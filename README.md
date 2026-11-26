@@ -28,7 +28,7 @@ An Antigravity sidecar plugin for real-time per-turn and cumulative token analyt
 
 ### 方式一：`npx` 一键安装（推荐，跨平台）
 
-无需手动建目录或克隆仓库，直接在终端执行：
+无需手动建目录或克隆仓库，安装脚本会根据系统自动配置 Sidecar 启动命令（Windows 为 `node.exe`，macOS/Linux 为 `node`）：
 
 ```bash
 # 安装或更新（默认安装到 ~/.gemini/config/plugins/token-meter）
@@ -59,12 +59,14 @@ New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.gemini\config\plugi
 git clone <YOUR_REPO_URL> "$env:USERPROFILE\.gemini\config\plugins\token-meter"
 ```
 
+> **Windows 手动安装提示**：如未使用 `npx` 安装，请在克隆后运行一次 `node bin/install.mjs`（或手动将 `sidecars/token_panel/sidecar.json` 中的 `"command": "node"` 改为 `"node.exe"`）。
+
 ### 方式三：手动下载 ZIP 安装
 
 1. 下载本仓库压缩包并解压，将目录重命名为 `token-meter`。
 2. 放入对应系统的插件目录：
    - macOS / Linux：`~/.gemini/config/plugins/token-meter`
-   - Windows：`%USERPROFILE%\.gemini\config\plugins\token-meter`
+   - Windows：`%USERPROFILE%\.gemini\config\plugins\token-meter`（Windows 手动解压需将 `sidecars/token_panel/sidecar.json` 中的 `"command"` 改为 `"node.exe"`）
 3. 确认目录下直接包含 `plugin.json`（避免多套一层目录）。
 4. 在 Antigravity 右侧边栏 `+` 菜单中选择 **Token Meter** 打开面板（或在 Customizations 页面确认插件已启用）。
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { cpSync, existsSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,13 +23,24 @@ export function getDefaultTargetDir(env = process.env) {
 }
 
 /**
+ * Resolve the sidecar Node executable name for the target OS.
+ */
+export function getNodeCommand(platform = process.platform) {
+  return platform === 'win32' ? 'node.exe' : 'node';
+}
+
+/**
  * Install or update the Token Meter plugin into `targetDir`.
  */
-export function installPlugin({ sourceDir = PACKAGE_ROOT, targetDir = getDefaultTargetDir() } = {}) {
+export function installPlugin({
+  sourceDir = PACKAGE_ROOT,
+  targetDir = getDefaultTargetDir(),
+  platform = process.platform,
+} = {}) {
   const src = resolve(sourceDir);
   const dst = resolve(targetDir);
 
-  if (samePath(src, dst)) {
+  if (samePath(src, dst, platform)) {
     return { status: 'noop', targetDir: dst, reason: 'source-equals-target' };
   }
   if (!existsSync(join(src, 'plugin.json'))) {
@@ -47,7 +58,15 @@ export function installPlugin({ sourceDir = PACKAGE_ROOT, targetDir = getDefault
     copied.push(item);
   }
 
-  return { status: 'installed', targetDir: dst, items: copied };
+  const command = getNodeCommand(platform);
+  const sidecarJsonPath = join(dst, 'sidecars', 'token_panel', 'sidecar.json');
+  if (existsSync(sidecarJsonPath)) {
+    const sidecar = JSON.parse(readFileSync(sidecarJsonPath, 'utf-8'));
+    sidecar.command = command;
+    writeFileSync(sidecarJsonPath, `${JSON.stringify(sidecar, null, 2)}\n`, 'utf-8');
+  }
+
+  return { status: 'installed', targetDir: dst, items: copied, command };
 }
 
 /**

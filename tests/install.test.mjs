@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   getDefaultTargetDir,
+  getNodeCommand,
   installPlugin,
   PACKAGE_ROOT,
   parseArgs,
@@ -112,6 +113,24 @@ describe('bin/install.mjs', () => {
       getDefaultTargetDir({ ANTIGRAVITY_PLUGINS_DIR: '/custom/plugins' }),
       join('/custom/plugins', 'token-meter'),
     );
+  });
+
+  it('configures node.exe on win32 and node on posix inside installed sidecar.json', () => {
+    assert.equal(getNodeCommand('win32'), 'node.exe');
+    assert.equal(getNodeCommand('darwin'), 'node');
+    assert.equal(getNodeCommand('linux'), 'node');
+
+    const winDir = join(makeTempDir(), 'win-tm');
+    const winRes = installPlugin({ targetDir: winDir, platform: 'win32' });
+    assert.equal(winRes.command, 'node.exe');
+    const winSidecar = JSON.parse(readFileSync(join(winDir, 'sidecars', 'token_panel', 'sidecar.json'), 'utf-8'));
+    assert.equal(winSidecar.command, 'node.exe');
+
+    const macDir = join(makeTempDir(), 'mac-tm');
+    const macRes = installPlugin({ targetDir: macDir, platform: 'darwin' });
+    assert.equal(macRes.command, 'node');
+    const macSidecar = JSON.parse(readFileSync(join(macDir, 'sidecars', 'token_panel', 'sidecar.json'), 'utf-8'));
+    assert.equal(macSidecar.command, 'node');
   });
 
   it('supports end-to-end CLI install and uninstall execution', () => {

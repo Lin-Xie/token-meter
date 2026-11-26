@@ -449,14 +449,13 @@ describe('computeUsage', () => {
 });
 
 describe('plugin manifest portability', () => {
-  it('uses cross-platform node command and clean plugin.json without author', () => {
+  it('uses supported node command and clean plugin.json without author', () => {
     const rootDir = join(dirname(fileURLToPath(import.meta.url)), '..');
     const pluginJson = JSON.parse(readFileSync(join(rootDir, 'plugin.json'), 'utf-8'));
     const sidecarJson = JSON.parse(readFileSync(join(rootDir, 'sidecars', 'token_panel', 'sidecar.json'), 'utf-8'));
 
     assert.equal(pluginJson.name, 'token-meter');
     assert.equal('author' in pluginJson, false);
-    assert.equal(sidecarJson.command, 'node');
-    assert.equal(sidecarJson.command.endsWith('.exe'), false);
+    assert.ok(['node', 'node.exe'].includes(sidecarJson.command));
   });
 });
