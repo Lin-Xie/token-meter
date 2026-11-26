@@ -6,7 +6,7 @@
   "description": "Antigravity sidecar plugin for live and historical token usage analytics",
   "license": "MIT",
   "bin": {
-    "token-meter": "./bin/install.mjs"
+    "token-meter": "./bin/cli.mjs"
   },
   "files": [
     "bin/",

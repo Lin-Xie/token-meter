@@ -102,7 +102,7 @@
     const turns = timeline.filter((t) => t.kind === 'turn' && t.hasData);
     container.textContent = '';
 
-    if (turns.length < 2) return;
+    if (turns.length === 0) return;
 
     const W = 360;
     const H = 144;
@@ -112,6 +112,8 @@
 
     const svg = svgEl('svg', {
       viewBox: `0 0 ${W} ${H}`,
+      width: W,
+      height: H,
       class: 'turn-chart-svg',
       role: 'img',
       'aria-label': mode === 'context' ? '各轮上下文水位趋势图' : '各轮 Token 消耗分布图',
@@ -188,14 +190,16 @@
       }
     }
 
-    const xOf = (idx) => PAD.left + (plotW * idx) / (turns.length - 1);
+    const xOf = (idx) => (turns.length === 1 ? PAD.left + plotW / 2 : PAD.left + (plotW * idx) / (turns.length - 1));
     const yOf = (val) => PAD.top + plotH * (1 - Math.min(1, Math.max(0, val / yMax)));
     const coords = ctxPoints.map((p) => ({ x: xOf(p.idx), y: yOf(p.val), ...p }));
-    const lineD = coords.map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
-    const areaD = `${lineD} L${coords[coords.length - 1].x.toFixed(1)},${(PAD.top + plotH).toFixed(1)} L${coords[0].x.toFixed(1)},${(PAD.top + plotH).toFixed(1)} Z`;
+    if (coords.length >= 2) {
+      const lineD = coords.map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+      const areaD = `${lineD} L${coords[coords.length - 1].x.toFixed(1)},${(PAD.top + plotH).toFixed(1)} L${coords[0].x.toFixed(1)},${(PAD.top + plotH).toFixed(1)} Z`;
 
-    svg.append(svgEl('path', { d: areaD, class: 'chart-area' }));
-    svg.append(svgEl('path', { d: lineD, class: 'chart-line' }));
+      svg.append(svgEl('path', { d: areaD, class: 'chart-area' }));
+      svg.append(svgEl('path', { d: lineD, class: 'chart-line' }));
+    }
 
     for (const idx of compactAfterTurn) {
       if (idx + 1 < coords.length) {
@@ -224,11 +228,16 @@
       }
     });
 
-    container.append(svg, tipEl, buildLegend([
+    const legend = buildLegend([
       { cls: 'line-ctx', label: '上下文输入' },
       { cls: 'ref-warn', label: '60% 偏高' },
       { cls: 'ref-danger', label: '80% 建议压缩' },
-    ]));
+    ]);
+    if (turns.length === 1) {
+      container.append(svg, tipEl, domEl('div', 'chart-hint', '仅 1 轮数据，第 2 轮起自动连线展示趋势'), legend);
+    } else {
+      container.append(svg, tipEl, legend);
+    }
   }
 
   function renderHistoryTrendChart(container, series, opts = {}) {
@@ -251,6 +260,8 @@
 
     const svg = svgEl('svg', {
       viewBox: `0 0 ${W} ${H}`,
+      width: W,
+      height: H,
       class: 'turn-chart-svg',
       role: 'img',
       'aria-label': '历史 Token 趋势图',

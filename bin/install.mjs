@@ -1,5 +1,15 @@
 #!/usr/bin/env node
-import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  cpSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -29,6 +39,38 @@ export function getNodeCommand(platform = process.platform) {
   return platform === 'win32' ? 'node.exe' : 'node';
 }
 
+function syncPath(srcPath, dstPath) {
+  const srcStat = lstatSync(srcPath);
+  if (srcStat.isDirectory()) {
+    if (existsSync(dstPath)) {
+      const dstStat = lstatSync(dstPath);
+      if (!dstStat.isDirectory()) {
+        rmSync(dstPath, { recursive: true, force: true });
+      }
+    }
+    mkdirSync(dstPath, { recursive: true });
+    const srcEntries = readdirSync(srcPath);
+    const srcSet = new Set(srcEntries);
+    for (const name of srcEntries) {
+      syncPath(join(srcPath, name), join(dstPath, name));
+    }
+    for (const name of readdirSync(dstPath)) {
+      if (!srcSet.has(name)) {
+        rmSync(join(dstPath, name), { recursive: true, force: true });
+      }
+    }
+    return;
+  }
+
+  if (existsSync(dstPath)) {
+    const dstStat = lstatSync(dstPath);
+    if (dstStat.isDirectory() || dstStat.isSymbolicLink()) {
+      rmSync(dstPath, { recursive: true, force: true });
+    }
+  }
+  cpSync(srcPath, dstPath, { force: true });
+}
+
 /**
  * Install or update the Token Meter plugin into `targetDir`.
  */
@@ -53,8 +95,7 @@ export function installPlugin({
     const srcItem = join(src, item);
     if (!existsSync(srcItem)) continue;
     const dstItem = join(dst, item);
-    rmSync(dstItem, { recursive: true, force: true });
-    cpSync(srcItem, dstItem, { recursive: true });
+    syncPath(srcItem, dstItem);
     copied.push(item);
   }
 
@@ -132,7 +173,8 @@ function printHelp() {
   console.log(`Token Meter installer for Antigravity
 
 Usage:
-  npx github:Lin-Xie/token-meter [install|uninstall] [--target <dir>]
+  npx --yes github:Lin-Xie/token-meter [install|uninstall] [--target <dir>]
+  npx.cmd --yes github:Lin-Xie/token-meter [install|uninstall] [--target <dir>]   (Windows PowerShell / CMD)
 
 Options:
   install             Install or update Token Meter (default)
@@ -173,11 +215,23 @@ export function runCli(argv = process.argv.slice(2), env = process.env) {
   return res;
 }
 
+function canonicalPath(p) {
+  try {
+    return realpathSync.native(p);
+  } catch {
+    try {
+      return realpathSync(p);
+    } catch {
+      return resolve(p);
+    }
+  }
+}
+
 function isDirectRun() {
   if (!process.argv[1]) return false;
   try {
-    const selfPath = realpathSync(fileURLToPath(import.meta.url));
-    const entryPath = realpathSync(resolve(process.argv[1]));
+    const selfPath = canonicalPath(fileURLToPath(import.meta.url));
+    const entryPath = canonicalPath(resolve(process.argv[1]));
     return process.platform === 'win32'
       ? selfPath.toLowerCase() === entryPath.toLowerCase()
       : selfPath === entryPath;

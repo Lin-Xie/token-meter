@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
@@ -50,17 +50,27 @@ describe('bin/install.mjs', () => {
     assert.equal(existsSync(join(targetDir, 'package.json')), false);
   });
 
-  it('removes stale files inside sidecars during update', () => {
+  it('updates sidecars in-place while preserving directory inode and removing stale files', () => {
     const targetDir = join(makeTempDir(), 'token-meter');
     installPlugin({ targetDir });
 
-    const staleFile = join(targetDir, 'sidecars', 'obsolete.txt');
-    writeFileSync(staleFile, 'stale', 'utf-8');
-    assert.equal(existsSync(staleFile), true);
+    const panelDir = join(targetDir, 'sidecars', 'token_panel');
+    const beforeIno = statSync(panelDir).ino;
+    const appJsPath = join(panelDir, 'app.js');
+    const staleSidecarFile = join(targetDir, 'sidecars', 'obsolete.txt');
+    const stalePanelFile = join(panelDir, 'obsolete-panel.js');
+
+    writeFileSync(appJsPath, 'old', 'utf-8');
+    writeFileSync(staleSidecarFile, 'stale', 'utf-8');
+    writeFileSync(stalePanelFile, 'stale', 'utf-8');
 
     installPlugin({ targetDir });
-    assert.equal(existsSync(staleFile), false);
-    assert.equal(existsSync(join(targetDir, 'sidecars', 'token_panel', 'main.mjs')), true);
+
+    assert.equal(statSync(panelDir).ino, beforeIno);
+    assert.notEqual(readFileSync(appJsPath, 'utf-8'), 'old');
+    assert.equal(existsSync(staleSidecarFile), false);
+    assert.equal(existsSync(stalePanelFile), false);
+    assert.equal(existsSync(join(panelDir, 'main.mjs')), true);
   });
 
   it('guards against overwriting or deleting the source repository itself', () => {
@@ -144,6 +154,31 @@ describe('bin/install.mjs', () => {
     assert.equal(existsSync(join(targetDir, 'plugin.json')), true);
 
     const uninstallOut = execFileSync(process.execPath, [scriptPath, 'uninstall', '--target', targetDir], {
+      encoding: 'utf-8',
+    });
+    assert.match(uninstallOut, /Uninstalled from/);
+    assert.equal(existsSync(targetDir), false);
+  });
+
+  it('exposes LF-only bin/cli.mjs as package bin entrypoint and works end-to-end', () => {
+    const rootDir = join(dirname(fileURLToPath(import.meta.url)), '..');
+    const pkg = JSON.parse(readFileSync(join(rootDir, 'package.json'), 'utf-8'));
+    assert.equal(pkg.bin['token-meter'], './bin/cli.mjs');
+
+    const cliPath = join(rootDir, 'bin', 'cli.mjs');
+    const cliRaw = readFileSync(cliPath, 'utf-8');
+    assert.equal(cliRaw.startsWith('#!/usr/bin/env node\n'), true);
+    assert.equal(cliRaw.includes('\r'), false);
+
+    const helpOut = execFileSync(process.execPath, [cliPath, '--help'], { encoding: 'utf-8' });
+    assert.match(helpOut, /npx\.cmd --yes github:Lin-Xie\/token-meter/);
+
+    const targetDir = join(makeTempDir(), 'token-meter');
+    const installOut = execFileSync(process.execPath, [cliPath, '--target', targetDir], { encoding: 'utf-8' });
+    assert.match(installOut, /Installed to/);
+    assert.equal(existsSync(join(targetDir, 'plugin.json')), true);
+
+    const uninstallOut = execFileSync(process.execPath, [cliPath, 'uninstall', '--target', targetDir], {
       encoding: 'utf-8',
     });
     assert.match(uninstallOut, /Uninstalled from/);

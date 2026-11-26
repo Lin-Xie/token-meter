@@ -298,7 +298,7 @@
     const turns = Array.isArray(data?.turns) ? data.turns : [];
     const dataTurns = turns.filter((t) => t.kind === 'turn' && t.hasData).length;
     const card = $('chart-card');
-    if (dataTurns < 2) {
+    if (dataTurns < 1) {
       card.classList.add('hidden');
       $('turn-chart').textContent = '';
       return;

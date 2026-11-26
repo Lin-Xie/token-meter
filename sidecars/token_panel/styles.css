@@ -524,6 +524,13 @@ html, body {
   height: auto;
   display: block;
   overflow: visible;
+  flex: 0 0 auto;
+}
+
+.chart-hint {
+  font-size: 10px;
+  color: var(--tm-fg-muted);
+  text-align: center;
 }
 
 .chart-grid {
