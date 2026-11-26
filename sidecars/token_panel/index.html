@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Token Meter</title>
+  <script src="/preload.js"></script>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <main class="panel">
+    <header class="top-bar">
+      <div class="title-wrap">
+        <h1 class="panel-title">Token 用量</h1>
+        <span id="active-model" class="model-pill hidden" title="当前对话活跃模型"></span>
+      </div>
+      <div class="top-right">
+        <div id="main-tabs" class="seg-group" role="tablist" aria-label="视图切换">
+          <button type="button" class="seg-btn active" data-tab="current" role="tab" aria-selected="true">当前会话</button>
+          <button type="button" class="seg-btn" data-tab="history" role="tab" aria-selected="false">历史统计</button>
+        </div>
+        <span id="live-pill" class="live-pill stale" title="可见时自动同步，隐藏时自动降频">
+          <span class="live-dot" aria-hidden="true"></span>
+          <span id="live-text">连接中</span>
+        </span>
+      </div>
+    </header>
+
+    <section id="view-current" class="view-pane">
+      <section id="empty-state" class="empty-state hidden">
+        <p id="empty-text">当前对话暂无用量记录</p>
+      </section>
+
+      <section id="content" class="content hidden">
+        <article class="card summary-card">
+          <div class="hero-row">
+            <span class="hero-label">总消耗</span>
+            <div class="hero-value-wrap">
+              <span id="sum-total" class="hero-value mono">—</span>
+              <span class="hero-unit">tok</span>
+            </div>
+          </div>
+
+          <div class="metrics-grid">
+            <div class="metric">
+              <span class="metric-label">未命中输入</span>
+              <span id="sum-input" class="metric-value mono">—</span>
+            </div>
+            <div class="metric">
+              <span class="metric-label">缓存输入</span>
+              <span id="sum-cache" class="metric-value mono">—</span>
+            </div>
+            <div class="metric">
+              <span class="metric-label">输出</span>
+              <span id="sum-output" class="metric-value mono">—</span>
+            </div>
+          </div>
+
+          <div class="rate-block" title="命中率 = 缓存输入 / (未命中输入 + 缓存输入)；日志未包含缓存写入量，output 是否包含 thinking 视宿主记录而定">
+            <div class="rate-row">
+              <span class="rate-label">命中率</span>
+              <span id="sum-hit" class="rate-value mono">—</span>
+            </div>
+            <div class="rate-track" aria-hidden="true">
+              <div id="sum-hit-bar" class="rate-fill" style="width: 0%"></div>
+            </div>
+          </div>
+
+          <div id="ctx-block" class="ctx-block" title="最近一次模型调用的上下文输入 (未命中输入 + 缓存输入)">
+            <div class="rate-row">
+              <div class="ctx-label-wrap">
+                <span class="rate-label">当前上下文</span>
+                <span id="ctx-badge" class="ctx-badge hidden"></span>
+              </div>
+              <div class="ctx-right">
+                <span id="ctx-value" class="rate-value mono">—</span>
+                <span class="ctx-sep">/</span>
+                <select id="ctx-limit" class="ctx-limit mono" aria-label="上下文窗口上限">
+                  <option value="auto" selected>自动</option>
+                  <option value="128000">128K</option>
+                  <option value="200000">200K</option>
+                  <option value="500000">500K</option>
+                  <option value="1000000">1M</option>
+                  <option value="2000000">2M</option>
+                </select>
+              </div>
+            </div>
+            <div class="rate-track" aria-hidden="true">
+              <div id="ctx-bar" class="rate-fill ctx-fill" style="width: 0%"></div>
+            </div>
+          </div>
+
+          <div id="subagent-wrap" class="sub-wrap hidden">
+            <button id="subagent-row" type="button" class="sub-row" aria-expanded="false">
+              <span class="sub-label">其中子智能体 <span id="sub-caret" class="sub-caret">▸</span></span>
+              <span id="sum-subagent" class="mono">—</span>
+            </button>
+            <ul id="subagents-list" class="subagents-list hidden"></ul>
+          </div>
+
+          <div id="models-block" class="models-block hidden"></div>
+        </article>
+
+        <article id="chart-card" class="card chart-card hidden">
+          <div class="chart-head">
+            <button id="chart-toggle" type="button" class="chart-toggle" aria-expanded="true">
+              <span>趋势图</span>
+              <span id="chart-caret" class="sub-caret">▾</span>
+            </button>
+            <div id="chart-tabs" class="seg-group" role="tablist" aria-label="图表视图">
+              <button type="button" class="seg-btn active" data-mode="tokens" role="tab" aria-selected="true">每轮消耗</button>
+              <button type="button" class="seg-btn" data-mode="context" role="tab" aria-selected="false">上下文水位</button>
+            </div>
+          </div>
+          <div id="turn-chart" class="turn-chart"></div>
+        </article>
+
+        <article id="codex-card" class="card codex-card hidden">
+          <div class="codex-head">
+            <span class="codex-title">Codex（不计入总消耗）</span>
+            <span id="codex-calls" class="codex-calls">0 次</span>
+          </div>
+          <div id="codex-body" class="codex-body mono">—</div>
+          <div id="codex-quota" class="codex-quota hidden"></div>
+        </article>
+
+        <section class="turns-section">
+          <div class="section-head">
+            <span class="section-title">各轮明细</span>
+            <span id="turns-count" class="turns-count">0 轮</span>
+          </div>
+          <ul id="turns-list" class="turns-list"></ul>
+        </section>
+      </section>
+    </section>
+
+    <section id="view-history" class="view-pane hidden">
+      <div class="history-toolbar">
+        <div id="history-ranges" class="seg-group" role="tablist" aria-label="统计周期">
+          <button type="button" class="seg-btn" data-range="1d" role="tab" aria-selected="false">今日</button>
+          <button type="button" class="seg-btn active" data-range="7d" role="tab" aria-selected="true">7 天</button>
+          <button type="button" class="seg-btn" data-range="30d" role="tab" aria-selected="false">30 天</button>
+        </div>
+        <button id="history-refresh" type="button" class="icon-btn" title="立即刷新历史统计">刷新</button>
+      </div>
+
+      <section id="history-loading" class="empty-state">
+        <p id="history-empty-text">正在汇总历史统计...</p>
+      </section>
+
+      <section id="history-content" class="content hidden">
+        <article class="card summary-card">
+          <div class="hero-row">
+            <span id="hist-hero-label" class="hero-label">近 7 天总消耗</span>
+            <div class="hero-value-wrap">
+              <span id="hist-total" class="hero-value mono">—</span>
+              <span class="hero-unit">tok</span>
+            </div>
+          </div>
+
+          <div class="metrics-grid">
+            <div class="metric">
+              <span class="metric-label">未命中输入</span>
+              <span id="hist-input" class="metric-value mono">—</span>
+            </div>
+            <div class="metric">
+              <span class="metric-label">缓存输入</span>
+              <span id="hist-cache" class="metric-value mono">—</span>
+            </div>
+            <div class="metric">
+              <span class="metric-label">输出</span>
+              <span id="hist-output" class="metric-value mono">—</span>
+            </div>
+          </div>
+
+          <div class="rate-block" title="命中率 = 缓存输入 / (未命中输入 + 缓存输入)">
+            <div class="rate-row">
+              <span class="rate-label">整体命中率</span>
+              <span id="hist-hit" class="rate-value mono">—</span>
+            </div>
+            <div class="rate-track" aria-hidden="true">
+              <div id="hist-hit-bar" class="rate-fill" style="width: 0%"></div>
+            </div>
+          </div>
+
+          <div class="hist-meta-grid">
+            <div class="hist-meta-item">
+              <span class="metric-label">活跃会话</span>
+              <span id="hist-convs" class="metric-value mono">0 个</span>
+            </div>
+            <div class="hist-meta-item">
+              <span id="hist-avg-label" class="metric-label">日均消耗</span>
+              <span id="hist-avg" class="metric-value mono">—</span>
+            </div>
+            <div class="hist-meta-item">
+              <span class="metric-label">总轮次</span>
+              <span id="hist-turns" class="metric-value mono">0 轮</span>
+            </div>
+          </div>
+        </article>
+
+        <article class="card chart-card">
+          <div class="chart-head">
+            <span id="hist-trend-title" class="section-title">近 7 天趋势</span>
+            <button id="history-hit-toggle" type="button" class="toggle-chip active" aria-pressed="true">叠加命中率</button>
+          </div>
+          <div id="history-trend-chart" class="turn-chart"></div>
+        </article>
+
+        <article class="card chart-card">
+          <div class="chart-head">
+            <span class="section-title">模型分布</span>
+            <span id="hist-models-count" class="turns-count">0 个</span>
+          </div>
+          <div id="history-models-chart" class="dist-list"></div>
+        </article>
+
+        <article id="hist-codex-card" class="card codex-card hidden">
+          <div class="codex-head">
+            <span class="codex-title">Codex 周期统计（独立计费）</span>
+            <span id="hist-codex-sessions" class="codex-calls">0 个会话</span>
+          </div>
+          <div id="hist-codex-body" class="codex-body mono">—</div>
+          <div id="hist-codex-quota" class="codex-quota hidden"></div>
+        </article>
+
+        <section class="turns-section">
+          <div class="section-head">
+            <span class="section-title">高消耗会话 Top 10</span>
+            <span class="turns-count">已合并子会话</span>
+          </div>
+          <ul id="history-top-list" class="turns-list"></ul>
+        </section>
+      </section>
+    </section>
+  </main>
+
+  <script src="/charts.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

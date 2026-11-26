@@ -1,0 +1,12 @@
+{
+  "name": "token-meter",
+  "displayName": "Token Meter",
+  "version": "0.3.0",
+  "description": "Display per-turn and cumulative token usage, turn/context and 1d/7d/30d cross-conversation SVG charts, multi-model breakdowns, context watermark, /compact checkpoints, cache hit rate, drill-down subagent totals, top conversations, and standalone Codex CLI usage.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "查看当前对话的 Token 消耗与上下文水位",
+    "统计今日、近 7 天与近 30 天的 Token 趋势",
+    "排查高消耗历史对话与子智能体用量明细"
+  ]
+}

@@ -1,0 +1,12 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# Runtime & Logs
+node_modules/
+*.log
+*.tmp
+usage-index*.json

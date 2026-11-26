@@ -1,0 +1,14 @@
+{
+  "name": "token-meter",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "description": "Antigravity sidecar plugin for live and historical token usage analytics",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  }
+}
