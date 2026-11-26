@@ -26,23 +26,40 @@ An Antigravity sidecar plugin for real-time per-turn and cumulative token analyt
 
 ## 安装指南
 
-将本仓库放到 Antigravity 全局插件目录 `~/.gemini/config/plugins/token-meter` 下即可自动发现生效。
+### 方式一：`npx` 一键安装（推荐，跨平台）
 
-### macOS / Linux
+无需手动建目录或克隆仓库，直接在终端执行：
+
+```bash
+# 安装或更新（默认安装到 ~/.gemini/config/plugins/token-meter）
+npx github:<YOUR_GITHUB_USER>/token-meter
+
+# 卸载
+npx github:<YOUR_GITHUB_USER>/token-meter uninstall
+
+# 指定自定义安装目录（可选）
+npx github:<YOUR_GITHUB_USER>/token-meter --target /path/to/plugins/token-meter
+```
+
+### 方式二：Git 克隆安装
+
+将本仓库克隆到 Antigravity 全局插件目录 `~/.gemini/config/plugins/token-meter` 下即可自动发现生效：
+
+#### macOS / Linux
 
 ```bash
 mkdir -p ~/.gemini/config/plugins
 git clone <YOUR_REPO_URL> ~/.gemini/config/plugins/token-meter
 ```
 
-### Windows (PowerShell)
+#### Windows (PowerShell)
 
 ```powershell
 New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.gemini\config\plugins" | Out-Null
 git clone <YOUR_REPO_URL> "$env:USERPROFILE\.gemini\config\plugins\token-meter"
 ```
 
-### 手动下载 ZIP 安装
+### 方式三：手动下载 ZIP 安装
 
 1. 下载本仓库压缩包并解压，将目录重命名为 `token-meter`。
 2. 放入对应系统的插件目录：
@@ -53,8 +70,8 @@ git clone <YOUR_REPO_URL> "$env:USERPROFILE\.gemini\config\plugins\token-meter"
 
 ### 更新与卸载
 
-- **更新**：在插件目录执行 `git pull`（若已开启侧边栏，重新打开或重启插件即可加载最新版本）。
-- **卸载**：在 Antigravity Customizations 页面禁用或移除，或直接删除 `~/.gemini/config/plugins/token-meter` 目录。
+- **更新**：重新执行 `npx github:<YOUR_GITHUB_USER>/token-meter`，或在插件目录执行 `git pull`（若已开启侧边栏，重新打开或重启插件即可加载最新版本）。
+- **卸载**：执行 `npx github:<YOUR_GITHUB_USER>/token-meter uninstall`，或在 Antigravity Customizations 页面禁用/移除，也可直接删除 `~/.gemini/config/plugins/token-meter` 目录。
 
 ## 隐私与本地数据路径
 
@@ -71,7 +88,9 @@ git clone <YOUR_REPO_URL> "$env:USERPROFILE\.gemini\config\plugins\token-meter"
 ```text
 token-meter/
 ├── plugin.json                        # Antigravity 插件清单
-├── package.json                       # Node 版本声明与测试脚本
+├── package.json                       # Node 版本声明、bin 入口与测试脚本
+├── bin/
+│   └── install.mjs                    # 跨平台 npx 一键安装 / 卸载脚本
 ├── assets/
 │   └── logo.svg                       # 插件图标
 ├── sidecars/
@@ -86,6 +105,7 @@ token-meter/
 │       ├── app.js                     # 前端状态与轮询渲染
 │       └── charts.js                  # SVG 图表绘制
 └── tests/
+    ├── install.test.mjs               # npx 安装/卸载脚本单元测试
     ├── transcript.test.mjs            # 实时解析与跨平台路径单元测试
     └── history.test.mjs               # 历史索引与防重复计数单元测试
 ```
