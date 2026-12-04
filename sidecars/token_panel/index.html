@@ -19,6 +19,11 @@
           <button type="button" class="seg-btn active" data-tab="current" role="tab" aria-selected="true">当前会话</button>
           <button type="button" class="seg-btn" data-tab="history" role="tab" aria-selected="false">历史统计</button>
         </div>
+        <button id="currency-toggle" type="button" class="icon-btn currency-btn mono" title="切换显示币种 (USD / CNY)">$</button>
+        <button id="settings-toggle" type="button" class="icon-btn settings-btn" title="费率与汇率设置" aria-pressed="false">
+          <span aria-hidden="true">⚙</span>
+          <span id="settings-badge" class="btn-dot hidden" aria-hidden="true"></span>
+        </button>
         <span id="live-pill" class="live-pill stale" title="可见时自动同步，隐藏时自动降频">
           <span class="live-dot" aria-hidden="true"></span>
           <span id="live-text">连接中</span>
@@ -32,12 +37,17 @@
       </section>
 
       <section id="content" class="content hidden">
+        <div id="current-unpriced-banner" class="notice-banner hidden"></div>
+
         <article class="card summary-card">
           <div class="hero-row">
             <span class="hero-label">总消耗</span>
-            <div class="hero-value-wrap">
-              <span id="sum-total" class="hero-value mono">—</span>
-              <span class="hero-unit">tok</span>
+            <div class="hero-right">
+              <div class="hero-value-wrap">
+                <span id="sum-total" class="hero-value mono">—</span>
+                <span class="hero-unit">tok</span>
+              </div>
+              <span id="sum-cost" class="hero-cost mono hidden">—</span>
             </div>
           </div>
 
@@ -45,14 +55,17 @@
             <div class="metric">
               <span class="metric-label">未命中输入</span>
               <span id="sum-input" class="metric-value mono">—</span>
+              <span id="sum-input-cost" class="metric-cost mono hidden"></span>
             </div>
             <div class="metric">
               <span class="metric-label">缓存输入</span>
               <span id="sum-cache" class="metric-value mono">—</span>
+              <span id="sum-cache-cost" class="metric-cost mono hidden"></span>
             </div>
             <div class="metric">
               <span class="metric-label">输出</span>
               <span id="sum-output" class="metric-value mono">—</span>
+              <span id="sum-output-cost" class="metric-cost mono hidden"></span>
             </div>
           </div>
 
@@ -88,6 +101,11 @@
             <div class="rate-track" aria-hidden="true">
               <div id="ctx-bar" class="rate-fill ctx-fill" style="width: 0%"></div>
             </div>
+            <div id="ctx-source" class="ctx-source"></div>
+            <details id="ctx-groups" class="ctx-groups hidden">
+              <summary>上下文组成</summary>
+              <ul id="ctx-groups-list" class="ctx-groups-list"></ul>
+            </details>
           </div>
 
           <div id="subagent-wrap" class="sub-wrap hidden">
@@ -108,21 +126,15 @@
               <span id="chart-caret" class="sub-caret">▾</span>
             </button>
             <div id="chart-tabs" class="seg-group" role="tablist" aria-label="图表视图">
-              <button type="button" class="seg-btn active" data-mode="tokens" role="tab" aria-selected="true">每轮消耗</button>
+              <button type="button" class="seg-btn active" data-mode="tokens" role="tab" aria-selected="true">每轮用量</button>
+              <button type="button" class="seg-btn" data-mode="cost" role="tab" aria-selected="false">每轮费用</button>
               <button type="button" class="seg-btn" data-mode="context" role="tab" aria-selected="false">上下文水位</button>
             </div>
           </div>
           <div id="turn-chart" class="turn-chart"></div>
         </article>
 
-        <article id="codex-card" class="card codex-card hidden">
-          <div class="codex-head">
-            <span class="codex-title">Codex（不计入总消耗）</span>
-            <span id="codex-calls" class="codex-calls">0 次</span>
-          </div>
-          <div id="codex-body" class="codex-body mono">—</div>
-          <div id="codex-quota" class="codex-quota hidden"></div>
-        </article>
+        <div id="external-providers-wrap" class="ext-providers-wrap"></div>
 
         <section class="turns-section">
           <div class="section-head">
@@ -149,12 +161,17 @@
       </section>
 
       <section id="history-content" class="content hidden">
+        <div id="history-unpriced-banner" class="notice-banner hidden"></div>
+
         <article class="card summary-card">
           <div class="hero-row">
             <span id="hist-hero-label" class="hero-label">近 7 天总消耗</span>
-            <div class="hero-value-wrap">
-              <span id="hist-total" class="hero-value mono">—</span>
-              <span class="hero-unit">tok</span>
+            <div class="hero-right">
+              <div class="hero-value-wrap">
+                <span id="hist-total" class="hero-value mono">—</span>
+                <span class="hero-unit">tok</span>
+              </div>
+              <span id="hist-cost" class="hero-cost mono hidden">—</span>
             </div>
           </div>
 
@@ -162,14 +179,17 @@
             <div class="metric">
               <span class="metric-label">未命中输入</span>
               <span id="hist-input" class="metric-value mono">—</span>
+              <span id="hist-input-cost" class="metric-cost mono hidden"></span>
             </div>
             <div class="metric">
               <span class="metric-label">缓存输入</span>
               <span id="hist-cache" class="metric-value mono">—</span>
+              <span id="hist-cache-cost" class="metric-cost mono hidden"></span>
             </div>
             <div class="metric">
               <span class="metric-label">输出</span>
               <span id="hist-output" class="metric-value mono">—</span>
+              <span id="hist-output-cost" class="metric-cost mono hidden"></span>
             </div>
           </div>
 
@@ -191,6 +211,7 @@
             <div class="hist-meta-item">
               <span id="hist-avg-label" class="metric-label">日均消耗</span>
               <span id="hist-avg" class="metric-value mono">—</span>
+              <span id="hist-avg-cost" class="metric-cost mono hidden"></span>
             </div>
             <div class="hist-meta-item">
               <span class="metric-label">总轮次</span>
@@ -202,7 +223,13 @@
         <article class="card chart-card">
           <div class="chart-head">
             <span id="hist-trend-title" class="section-title">近 7 天趋势</span>
-            <button id="history-hit-toggle" type="button" class="toggle-chip active" aria-pressed="true">叠加命中率</button>
+            <div class="chart-head-actions">
+              <div id="history-metric-tabs" class="seg-group" role="tablist" aria-label="历史趋势指标">
+                <button type="button" class="seg-btn active" data-metric="tokens" role="tab" aria-selected="true">用量</button>
+                <button type="button" class="seg-btn" data-metric="cost" role="tab" aria-selected="false">费用</button>
+              </div>
+              <button id="history-hit-toggle" type="button" class="toggle-chip active" aria-pressed="true">叠加命中率</button>
+            </div>
           </div>
           <div id="history-trend-chart" class="turn-chart"></div>
         </article>
@@ -215,14 +242,7 @@
           <div id="history-models-chart" class="dist-list"></div>
         </article>
 
-        <article id="hist-codex-card" class="card codex-card hidden">
-          <div class="codex-head">
-            <span class="codex-title">Codex 周期统计（独立计费）</span>
-            <span id="hist-codex-sessions" class="codex-calls">0 个会话</span>
-          </div>
-          <div id="hist-codex-body" class="codex-body mono">—</div>
-          <div id="hist-codex-quota" class="codex-quota hidden"></div>
-        </article>
+        <div id="hist-external-providers-wrap" class="ext-providers-wrap"></div>
 
         <section class="turns-section">
           <div class="section-head">
@@ -232,6 +252,97 @@
           <ul id="history-top-list" class="turns-list"></ul>
         </section>
       </section>
+    </section>
+
+    <section id="view-settings" class="view-pane hidden">
+      <div class="settings-toolbar">
+        <div class="settings-title-wrap">
+          <button id="settings-back" type="button" class="icon-btn">← 返回</button>
+          <span class="section-title">费率与汇率配置</span>
+        </div>
+        <span id="settings-status" class="settings-status"></span>
+      </div>
+
+      <article id="settings-pending-card" class="card settings-card hidden">
+        <div class="chart-head">
+          <span class="section-title">待补录与模型绑定</span>
+          <span id="settings-pending-count" class="turns-count">0 项</span>
+        </div>
+        <div id="settings-pending-list" class="pending-list"></div>
+      </article>
+
+      <article class="card settings-card">
+        <div class="chart-head">
+          <span class="section-title">币种与汇率（内部统一 USD 存储）</span>
+          <div id="set-currency-tabs" class="seg-group" role="tablist" aria-label="默认显示币种">
+            <button type="button" class="seg-btn active" data-currency="USD">USD ($)</button>
+            <button type="button" class="seg-btn" data-currency="CNY">CNY (¥)</button>
+          </div>
+        </div>
+
+        <div class="rate-info-row">
+          <span id="set-rate-info" class="rate-info-text mono">1 USD = 7.2000 CNY</span>
+          <button id="set-refresh-rate" type="button" class="icon-btn">立即刷新汇率</button>
+        </div>
+
+        <label class="check-row" title="每天首次查看面板时静默请求免 Key 公开汇率接口，不传输任何对话或本地数据">
+          <input id="set-auto-rate" type="checkbox" checked>
+          <span>每日自动更新 USD → CNY 汇率（仅请求公开汇率 API）</span>
+        </label>
+
+        <div class="inline-form-row">
+          <label class="field-label" for="set-rate-input">手动汇率</label>
+          <input id="set-rate-input" type="number" step="0.0001" min="0.0001" class="tm-input mono" placeholder="7.2000">
+          <button id="set-save-rate" type="button" class="icon-btn primary-btn">应用手动汇率</button>
+          <button id="set-restore-auto" type="button" class="icon-btn hidden">恢复自动</button>
+        </div>
+      </article>
+
+      <article class="card settings-card">
+        <div class="chart-head">
+          <span class="section-title">新增 / 覆盖模型单价（USD / 1M tokens）</span>
+        </div>
+        <form id="price-form" class="price-form">
+          <div class="form-row-full">
+            <label class="field-label" for="price-model-input">模型名称（精确匹配，如 my-custom-model）</label>
+            <input id="price-model-input" type="text" class="tm-input mono" placeholder="输入模型 ID" required>
+          </div>
+          <div class="form-grid-3">
+            <div class="form-col">
+              <label class="field-label" for="price-in-input">未命中输入 ($)</label>
+              <input id="price-in-input" type="number" step="0.0001" min="0" class="tm-input mono" placeholder="0.00" required>
+            </div>
+            <div class="form-col">
+              <label class="field-label" for="price-cache-input">缓存读取 ($)</label>
+              <input id="price-cache-input" type="number" step="0.0001" min="0" class="tm-input mono" placeholder="0.00" required>
+            </div>
+            <div class="form-col">
+              <label class="field-label" for="price-out-input">输出 ($)</label>
+              <input id="price-out-input" type="number" step="0.0001" min="0" class="tm-input mono" placeholder="0.00" required>
+            </div>
+          </div>
+          <div class="form-actions">
+            <button type="submit" class="icon-btn primary-btn">保存单价</button>
+            <button id="price-clear-btn" type="button" class="icon-btn">清空</button>
+          </div>
+        </form>
+      </article>
+
+      <article class="card settings-card">
+        <div class="chart-head">
+          <span class="section-title">单价表管理</span>
+          <button id="set-reset-all" type="button" class="icon-btn danger-btn">恢复全部默认</button>
+        </div>
+        <input id="price-search" type="search" class="tm-input" placeholder="筛选模型名称或厂商（如 Google / OpenAI / Anthropic）...">
+        <div id="custom-prices-wrap" class="prices-section hidden">
+          <div class="prices-subhead">自定义覆盖</div>
+          <div id="custom-prices-list" class="prices-list"></div>
+        </div>
+        <div class="prices-section">
+          <div id="builtin-prices-subhead" class="prices-subhead">内置参考单价（USD / 1M tok）</div>
+          <div id="builtin-prices-list" class="prices-list"></div>
+        </div>
+      </article>
     </section>
   </main>
 

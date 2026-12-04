@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
@@ -234,5 +234,362 @@ describe('HistoryIndex & computeHistory', () => {
     assert.equal(res30d.series.length, 30);
     assert.equal(new Set(res30d.series.map((s) => s.key)).size, 30);
     assert.equal(res30d.summary.total, 220);
+  });
+
+  it('keeps v1 index path untouched, records hourly per-model & MCP history in v2, and avoids etag collisions', () => {
+    const appData = makeTempDir();
+    const dataDir = makeTempDir();
+    const v1Path = join(dataDir, 'usage-index.v1.json');
+    const v2Path = join(dataDir, 'usage-index.v2.json');
+    writeFileSync(v1Path, JSON.stringify({ schemaVersion: 1, conversations: { keep: true }, codex: {} }), 'utf-8');
+
+    const convId = '12121212-1212-1212-1212-121212121212';
+    const ts1 = new Date(2026, 10, 29, 10, 0, 0).toISOString();
+    const ts2 = new Date(2026, 10, 29, 11, 0, 0).toISOString();
+    const nowMs = new Date(2026, 10, 29, 12, 0, 0).getTime();
+
+    const logPath = join(appData, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl');
+    writeJsonl(logPath, [
+      { type: 'USER_INPUT', created_at: ts1, content: 'work' },
+      {
+        type: 'PLANNER_RESPONSE',
+        created_at: ts1,
+        model: 'gemini-2.5-pro',
+        input_tokens: 1_000_000,
+        cache_read_tokens: 0,
+        output_tokens: 0,
+        tool_calls: [{ id: 'm1', name: 'call_mcp_tool', args: { ServerName: 'deepseek-mcp', ToolName: 'chat', Arguments: { model: 'deepseek-chat' } } }],
+      },
+      {
+        type: 'GENERIC',
+        created_at: ts1,
+        tool_call_id: 'm1',
+        content: '{"usage":{"prompt_tokens":1000000,"completion_tokens":1000000}}',
+      },
+    ]);
+
+    const idx = new HistoryIndex(v2Path);
+    const resA = computeHistory('1d', idx, [appData], { CODEX_HOME: makeTempDir() }, nowMs);
+    idx.save(true, nowMs);
+
+    // v1 file remains completely intact for safe rollback
+    assert.equal(JSON.parse(readFileSync(v1Path, 'utf-8')).conversations.keep, true);
+    assert.equal(existsSync(v2Path), true);
+    assert.ok(Math.abs(resA.summary.cost.usd - 1.25) < 1e-9);
+    assert.equal(resA.series[10].cost.status, 'complete');
+    assert.ok(Math.abs(resA.series[10].cost.usd - 1.25) < 1e-9);
+    assert.equal(resA.externalProviders.length, 1);
+    assert.equal(resA.externalProviders[0].id, 'mcp:deepseek-mcp');
+    assert.ok(Math.abs(resA.externalProviders[0].cost.usd - 0.7) < 1e-9);
+
+    // Etag collision regression: identical total tokens but different model/hour must produce a different etag
+    const appData2 = makeTempDir();
+    const idx2 = new HistoryIndex(join(makeTempDir(), 'v2-alt.json'));
+    writeJsonl(join(appData2, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl'), [
+      { type: 'USER_INPUT', created_at: ts2, content: 'work' },
+      {
+        type: 'PLANNER_RESPONSE',
+        created_at: ts2,
+        model: 'gpt-4o',
+        input_tokens: 1_000_000,
+        cache_read_tokens: 0,
+        output_tokens: 0,
+      },
+    ]);
+    const resB = computeHistory('1d', idx2, [appData2], { CODEX_HOME: makeTempDir() }, nowMs);
+    assert.equal(resB.summary.total, resA.summary.total);
+    assert.notEqual(resB.etag, resA.etag);
+
+    // Updating pricing config must also invalidate etag
+    const resC = computeHistory('1d', idx, [appData], { CODEX_HOME: makeTempDir() }, nowMs, {
+      revision: 5,
+      currency: 'CNY',
+      exchangeRate: 7.3,
+      customModels: { 'gemini-2.5-pro': { input: 2.0, cacheRead: 0.2, output: 10.0 } },
+      providerDefaultModels: {},
+    });
+    assert.notEqual(resC.etag, resA.etag);
+    assert.ok(Math.abs(resC.summary.cost.usd - 2.0) < 1e-9);
+  });
+
+  it('shares cumulative MCP baselines across conversations, heals structurally corrupt v2 index, and indexes recently written old Codex rollouts', () => {
+    const appData = makeTempDir();
+    const codexHome = makeTempDir();
+    const v2Path = join(makeTempDir(), 'usage-index.v2.json');
+    const convA = 'abababab-abab-abab-abab-abababababab';
+    const convB = 'cdcdcdcd-cdcd-cdcd-cdcd-cdcdcdcdcdcd';
+    const nowMs = new Date(2026, 10, 29, 14, 0, 0).getTime();
+    const tsA = new Date(2026, 10, 29, 10, 0, 0).toISOString();
+    const tsB = new Date(2026, 10, 29, 11, 0, 0).toISOString();
+
+    // Two Antigravity conversations sharing one cumulative external MCP sessionId: 100 then 150 => total must be 150, not 250
+    writeJsonl(join(appData, 'brain', convA, '.system_generated', 'logs', 'transcript.jsonl'), [
+      { type: 'USER_INPUT', created_at: tsA, content: 'A' },
+      { type: 'PLANNER_RESPONSE', created_at: tsA, model: 'gemini-2.5-pro', input_tokens: 100, cache_read_tokens: 0, output_tokens: 0, tool_calls: [{ id: 'a1', name: 'call_mcp_tool', args: { ServerName: 'shared-mcp', ToolName: 'chat', Arguments: {} } }] },
+      { type: 'GENERIC', created_at: tsA, tool_call_id: 'a1', content: JSON.stringify({ session_id: 'shared-ext', model: 'gpt-4o', cumulative_usage: true, usage: { prompt_tokens: 100, completion_tokens: 0 } }) },
+    ]);
+    writeJsonl(join(appData, 'brain', convB, '.system_generated', 'logs', 'transcript.jsonl'), [
+      { type: 'USER_INPUT', created_at: tsB, content: 'B' },
+      { type: 'PLANNER_RESPONSE', created_at: tsB, model: 'gemini-2.5-pro', input_tokens: 100, cache_read_tokens: 0, output_tokens: 0, tool_calls: [{ id: 'b1', name: 'call_mcp_tool', args: { ServerName: 'shared-mcp', ToolName: 'chat', Arguments: {} } }] },
+      { type: 'GENERIC', created_at: tsB, tool_call_id: 'b1', content: JSON.stringify({ session_id: 'shared-ext', model: 'gpt-4o', cumulative_usage: true, usage: { prompt_tokens: 150, completion_tokens: 0 } }) },
+    ]);
+
+    // Old Codex rollout in a >32-day-old directory (2026/09/01) modified today with today's event
+    const oldSid = 'eeeeeeee-1111-2222-3333-444444444444';
+    const oldRollout = join(codexHome, 'sessions', '2026', '09', '01', `rollout-2026-09-01-${oldSid}.jsonl`);
+    writeJsonl(oldRollout, [
+      { type: 'session_meta', payload: { id: oldSid, model: 'gpt-5-codex', timestamp: '2026-09-01T10:00:00Z' } },
+      { type: 'event_msg', timestamp: '2026-09-01T10:05:00Z', payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 200, cached_input_tokens: 0, output_tokens: 20 } } } },
+      { type: 'event_msg', timestamp: tsB, payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 500, cached_input_tokens: 100, output_tokens: 70 } } } },
+    ]);
+
+    const idx = new HistoryIndex(v2Path);
+    const res1 = computeHistory('1d', idx, [appData], { CODEX_HOME: codexHome }, nowMs);
+    idx.save(true, nowMs);
+
+    const sharedExt = res1.externalProviders.find((p) => p.id === 'mcp:shared-mcp');
+    assert.ok(sharedExt);
+    assert.equal(sharedExt.total, 150);
+    // Today's delta from old Codex rollout: in=300 (uncached 200 + cached 100), out=50 => total=350
+    assert.equal(res1.codex.sessions, 1);
+    assert.equal(res1.codex.uncachedInput, 200);
+    assert.equal(res1.codex.cached, 100);
+    assert.equal(res1.codex.output, 50);
+
+    // Structurally corrupted v2 JSON (valid JSON syntax, but null models bucket with REAL filePath & size/mtime) must self-heal
+    const convALog = join(appData, 'brain', convA, '.system_generated', 'logs', 'transcript.jsonl');
+    const stA = statSync(convALog);
+    writeFileSync(v2Path, JSON.stringify({
+      schemaVersion: 2,
+      conversations: {
+        [convA]: {
+          filePath: convALog,
+          ino: Number(stA.ino || 0),
+          offset: stA.size,
+          size: stA.size,
+          mtimeMs: stA.mtimeMs,
+          daily: { '2026-11-29': { turns: 1, models: null } },
+          hourly: {},
+          mcpEvents: [],
+        },
+      },
+      codex: {},
+    }), 'utf-8');
+    const healedIdx = new HistoryIndex(v2Path);
+    const res2 = computeHistory('1d', healedIdx, [appData], { CODEX_HOME: codexHome }, nowMs);
+    assert.equal(res2.summary.total, 200);
+
+    // Rewriting convA after compaction must NOT lose shared cumulative MCP progress
+    writeJsonl(convALog, [
+      { type: 'USER_INPUT', created_at: tsA, content: 'A rewritten' },
+      { type: 'PLANNER_RESPONSE', created_at: tsA, model: 'gemini-2.5-pro', input_tokens: 100, cache_read_tokens: 0, output_tokens: 0, tool_calls: [{ id: 'a2', name: 'call_mcp_tool', args: { ServerName: 'shared-mcp', ToolName: 'chat', Arguments: {} } }] },
+      { type: 'GENERIC', created_at: tsA, tool_call_id: 'a2', content: JSON.stringify({ session_id: 'shared-ext', model: 'gpt-4o', cumulative_usage: true, usage: { prompt_tokens: 100, completion_tokens: 0 } }) },
+    ]);
+    const res3 = computeHistory('1d', healedIdx, [appData], { CODEX_HOME: codexHome }, nowMs);
+    const sharedAfterRewrite = res3.externalProviders.find((p) => p.id === 'mcp:shared-mcp');
+    assert.equal(sharedAfterRewrite.total, 150);
+  });
+
+  it('persists and reloads DeepSeek Peak and Off-Peak buckets in v2 history index', () => {
+    const appData = makeTempDir();
+    const v2Path = join(makeTempDir(), 'usage-index.v2.json');
+    const convId = 'efefefef-1111-2222-3333-444444444444';
+
+    // Mon 2026-11-30: 02:00 UTC (10:00 CST Peak) + 05:00 UTC (13:00 CST Off-Peak) + MCP Off-Peak
+    const tsPeak = '2026-11-30T02:00:00Z';
+    const tsOff = '2026-11-30T05:00:00Z';
+    const nowMs = Date.parse('2026-11-30T05:30:00Z');
+
+    writeJsonl(join(appData, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl'), [
+      { type: 'USER_INPUT', created_at: tsPeak, content: 'ds peak' },
+      {
+        type: 'PLANNER_RESPONSE',
+        created_at: tsPeak,
+        model: 'deepseek-flash',
+        input_tokens: 1_000_000,
+        cache_read_tokens: 0,
+        output_tokens: 0,
+      },
+      { type: 'USER_INPUT', created_at: tsOff, content: 'ds off-peak' },
+      {
+        type: 'PLANNER_RESPONSE',
+        created_at: tsOff,
+        model: 'deepseek-flash',
+        input_tokens: 1_000_000,
+        cache_read_tokens: 0,
+        output_tokens: 0,
+        tool_calls: [
+          { id: 'm-ds', name: 'call_mcp_tool', args: { ServerName: 'ds-mcp', ToolName: 'chat', Arguments: {} } },
+        ],
+      },
+      {
+        type: 'GENERIC',
+        created_at: tsOff,
+        tool_call_id: 'm-ds',
+        content: JSON.stringify({ model: 'deepseek-v4-pro', usage: { prompt_tokens: 1_000_000, completion_tokens: 0 } }),
+      },
+    ]);
+
+    const idx1 = new HistoryIndex(v2Path);
+    const res1 = computeHistory('1d', idx1, [appData], { CODEX_HOME: makeTempDir() }, nowMs);
+    idx1.save(true, nowMs);
+
+    // 1M Peak ($0.30) + 1M Off-Peak ($0.15) = $0.45
+    assert.ok(Math.abs(res1.summary.cost.usd - 0.45) < 1e-9);
+    assert.ok(Math.abs(res1.externalProviders[0].cost.usd - 0.66) < 1e-9);
+
+    // Reload from disk and verify offPeak buckets survived persistence & validation
+    const idx2 = new HistoryIndex(v2Path);
+    const res2 = computeHistory('7d', idx2, [appData], { CODEX_HOME: makeTempDir() }, nowMs);
+    assert.ok(Math.abs(res2.summary.cost.usd - 0.45) < 1e-9);
+    assert.ok(Math.abs(res2.externalProviders[0].cost.usd - 0.66) < 1e-9);
+  });
+
+  it('tracks ephemeral codex_review and async codex_poll in history without double-counting rollout sessions and computes cross-midnight ephemeral deltas', () => {
+    const appData = makeTempDir();
+    const codexHome = makeTempDir();
+    const v2Path = join(makeTempDir(), 'usage-index.v2.json');
+    const nowMs = new Date(2026, 10, 30, 14, 0, 0).getTime();
+    const tsDay1 = new Date(2026, 10, 29, 23, 0, 0).toISOString();
+    const tsToday1 = new Date(2026, 10, 30, 10, 0, 0).toISOString();
+    const tsToday2 = new Date(2026, 10, 30, 11, 0, 0).toISOString();
+
+    // Conv 1: Ephemeral truncated codex_review (recovered from transcript_full.jsonl, no rollout file)
+    const convEph = 'a1a1a1a1-1111-2222-3333-444444444444';
+    const ephFullJson = JSON.stringify({
+      status: 'completed',
+      session_id: 'eph-rev-1',
+      job_id: 'job-eph-1',
+      model: 'gpt-5-codex',
+      usage: { input_tokens: 1_000_000, cached_input_tokens: 0, output_tokens: 0 },
+      reply: 'r'.repeat(200),
+    });
+    writeJsonl(join(appData, 'brain', convEph, '.system_generated', 'logs', 'transcript.jsonl'), [
+      { step_index: 0, type: 'USER_INPUT', created_at: tsToday1, content: 'ephemeral review' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: tsToday1,
+        model: 'gemini-2.5-pro',
+        input_tokens: 100,
+        cache_read_tokens: 0,
+        output_tokens: 10,
+        tool_calls: [{ id: 'eph-1', name: 'call_mcp_tool', args: { ServerName: 'codex-cli', ToolName: 'codex_review', Arguments: { cwd: 'C:/repo' } } }],
+      },
+      {
+        step_index: 2,
+        type: 'GENERIC',
+        created_at: tsToday1,
+        tool_call_id: 'eph-1',
+        content: ephFullJson.slice(0, 40) + '\n<truncated 200 bytes>\n' + ephFullJson.slice(-20),
+        truncated_fields: ['content'],
+      },
+    ]);
+    writeJsonl(join(appData, 'brain', convEph, '.system_generated', 'logs', 'transcript_full.jsonl'), [
+      { step_index: 0, type: 'USER_INPUT', created_at: tsToday1, content: 'ephemeral review' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: tsToday1, model: 'gemini-2.5-pro', input_tokens: 100, cache_read_tokens: 0, output_tokens: 10 },
+      { step_index: 2, type: 'GENERIC', created_at: tsToday1, tool_call_id: 'eph-1', content: ephFullJson },
+    ]);
+
+    // Conv 2: Async ephemeral codex_review (running) + codex_poll (completed), plus a non-ephemeral session that ALSO has a rollout file (must not double-count)
+    const convAsync = 'b2b2b2b2-1111-2222-3333-444444444444';
+    const nonEphSid = 'non-eph-9999-8888-7777-666666666666';
+    writeJsonl(join(appData, 'brain', convAsync, '.system_generated', 'logs', 'transcript.jsonl'), [
+      { type: 'USER_INPUT', created_at: tsDay1, content: 'cross midnight ephemeral' },
+      {
+        type: 'PLANNER_RESPONSE',
+        created_at: tsDay1,
+        model: 'gemini-2.5-pro',
+        input_tokens: 100,
+        cache_read_tokens: 0,
+        output_tokens: 10,
+        tool_calls: [{ id: 'xm-1', name: 'call_mcp_tool', args: { ServerName: 'codex-cli', ToolName: 'codex_exec', Arguments: { ephemeral: true } } }],
+      },
+      {
+        type: 'GENERIC',
+        created_at: tsDay1,
+        tool_call_id: 'xm-1',
+        content: JSON.stringify({ status: 'completed', session_id: 'eph-multi', model: 'gpt-5-codex', usage: { input_tokens: 1000, cached_input_tokens: 400, output_tokens: 100 } }),
+      },
+      { type: 'USER_INPUT', created_at: tsToday2, content: 'async + follow-up' },
+      {
+        type: 'PLANNER_RESPONSE',
+        created_at: tsToday2,
+        model: 'gemini-2.5-pro',
+        input_tokens: 100,
+        cache_read_tokens: 0,
+        output_tokens: 10,
+        tool_calls: [
+          { id: 'xm-2', name: 'call_mcp_tool', args: { ServerName: 'codex-cli', ToolName: 'codex_reply', Arguments: { session_id: 'eph-multi' } } },
+          { id: 'ar-1', name: 'call_mcp_tool', args: { ServerName: 'codex-cli', ToolName: 'codex_review', Arguments: { cwd: 'C:/repo' } } },
+          { id: 'ne-1', name: 'call_mcp_tool', args: { ServerName: 'codex-cli', ToolName: 'codex_review', Arguments: { cwd: 'C:/repo' } } },
+        ],
+      },
+      {
+        type: 'GENERIC',
+        created_at: tsToday2,
+        tool_call_id: 'xm-2',
+        content: JSON.stringify({ status: 'completed', session_id: 'eph-multi', model: 'gpt-5-codex', usage: { input_tokens: 1600, cached_input_tokens: 900, output_tokens: 250 } }),
+      },
+      {
+        type: 'GENERIC',
+        created_at: tsToday2,
+        tool_call_id: 'ar-1',
+        content: JSON.stringify({ status: 'running', job_id: 'job-ar-1', session_id: 'eph-async-rev', tool: 'codex_review' }),
+      },
+      {
+        type: 'GENERIC',
+        created_at: tsToday2,
+        tool_call_id: 'ne-1',
+        content: JSON.stringify({ status: 'completed', session_id: nonEphSid, model: 'gpt-5-codex', usage: { input_tokens: 5000, cached_input_tokens: 3000, output_tokens: 500 } }),
+      },
+      {
+        type: 'PLANNER_RESPONSE',
+        created_at: tsToday2,
+        model: 'gemini-2.5-pro',
+        input_tokens: 100,
+        cache_read_tokens: 0,
+        output_tokens: 10,
+        tool_calls: [{ id: 'ar-poll', name: 'call_mcp_tool', args: { ServerName: 'codex-cli', ToolName: 'codex_poll', Arguments: { job_id: 'job-ar-1' } } }],
+      },
+      {
+        type: 'GENERIC',
+        created_at: tsToday2,
+        tool_call_id: 'ar-poll',
+        content: JSON.stringify({ status: 'completed', session_id: 'eph-async-rev', job_id: 'job-ar-1', model: 'gpt-5-codex', usage: { input_tokens: 2000, cached_input_tokens: 1000, output_tokens: 300 } }),
+      },
+    ]);
+
+    // Rollout file for nonEphSid (same usage as transcript -> must be counted once via rollout, NOT twice)
+    writeJsonl(join(codexHome, 'sessions', '2026', '11', '30', `rollout-2026-11-30-${nonEphSid}.jsonl`), [
+      { type: 'session_meta', payload: { id: nonEphSid, model: 'gpt-5-codex', timestamp: tsToday2 } },
+      { type: 'event_msg', timestamp: tsToday2, payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 5000, cached_input_tokens: 3000, output_tokens: 500 } } } },
+    ]);
+
+    const idx = new HistoryIndex(v2Path);
+    const res1d = computeHistory('1d', idx, [appData], { CODEX_HOME: codexHome }, nowMs);
+    idx.save(true, nowMs);
+
+    // 1d Codex sessions: nonEphSid (rollout) + eph-rev-1 + eph-multi (today delta) + eph-async-rev = 4 sessions
+    // Today totals:
+    // - nonEphSid: in=5000, cached=3000, out=500
+    // - eph-rev-1: in=1_000_000, cached=0, out=0
+    // - eph-multi (delta from day1 1000/400/100 -> 1600/900/250): in=600, cached=500, out=150
+    // - eph-async-rev: in=2000, cached=1000, out=300
+    // Sum: totalIn=1_007_600, cached=4500, uncached=1_003_100, output=950
+    assert.equal(res1d.codex.sessions, 4);
+    assert.equal(res1d.codex.uncachedInput, 1_003_100);
+    assert.equal(res1d.codex.cached, 4500);
+    assert.equal(res1d.codex.output, 950);
+    assert.equal(res1d.codex.models[0].model, 'gpt-5-codex');
+    assert.equal(res1d.externalProviders.filter((p) => p.id === 'mcp:codex-cli').length, 0);
+
+    // 7d totals include day1 of eph-multi (in=1000, cached=400, out=100)
+    const idxReloaded = new HistoryIndex(v2Path);
+    const res7d = computeHistory('7d', idxReloaded, [appData], { CODEX_HOME: codexHome }, nowMs);
+    assert.equal(res7d.codex.sessions, 4);
+    assert.equal(res7d.codex.uncachedInput, 1_003_700);
+    assert.equal(res7d.codex.cached, 4900);
+    assert.equal(res7d.codex.output, 1050);
   });
 });

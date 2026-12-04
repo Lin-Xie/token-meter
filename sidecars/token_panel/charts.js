@@ -92,11 +92,14 @@
 
   function renderTurnChart(container, turnsDesc, opts = {}) {
     if (!container) return;
-    const mode = opts.mode === 'context' ? 'context' : 'tokens';
+    const mode = opts.mode === 'context' ? 'context' : opts.mode === 'cost' ? 'cost' : 'tokens';
     const ctxLimit = Number(opts.ctxLimit) > 0 ? Number(opts.ctxLimit) : 1_000_000;
     const fmtTok = opts.fmtTok || fmtAxis;
     const fmtExact = opts.fmtExact || ((n) => String(n ?? '—'));
     const fmtPct = opts.fmtPct || ((v) => `${Number(v || 0).toFixed(1)}%`);
+    const fmtCostObj = opts.fmtCostObj || ((c) => (typeof c?.usd === 'number' ? `$${c.usd.toFixed(4)}` : '未定价'));
+    const fmtMoneyAxis = opts.fmtMoneyAxis || ((usd) => `$${usd.toFixed(2)}`);
+    const fmtMoneyShort = opts.fmtMoneyShort || ((usd) => `$${Number(usd || 0).toFixed(4)}`);
 
     const timeline = Array.isArray(turnsDesc) ? turnsDesc.slice().reverse() : [];
     const turns = timeline.filter((t) => t.kind === 'turn' && t.hasData);
@@ -106,9 +109,16 @@
 
     const W = 360;
     const H = 144;
-    const PAD = { top: 14, right: 10, bottom: 22, left: 38 };
+    const PAD = { top: 14, right: 10, bottom: 22, left: mode === 'cost' ? 44 : 38 };
     const plotW = W - PAD.left - PAD.right;
     const plotH = H - PAD.top - PAD.bottom;
+
+    const aria =
+      mode === 'context'
+        ? '各轮上下文水位趋势图'
+        : mode === 'cost'
+          ? '各轮费用分布图'
+          : '各轮 Token 消耗分布图';
 
     const svg = svgEl('svg', {
       viewBox: `0 0 ${W} ${H}`,
@@ -116,7 +126,7 @@
       height: H,
       class: 'turn-chart-svg',
       role: 'img',
-      'aria-label': mode === 'context' ? '各轮上下文水位趋势图' : '各轮 Token 消耗分布图',
+      'aria-label': aria,
     });
     const tipEl = domEl('div', 'chart-tooltip hidden');
 
@@ -129,29 +139,73 @@
       }
     }
 
-    if (mode === 'tokens') {
-      const yMax = Math.max(1, ...turns.map((t) => t.total || 0)) * 1.1;
-      drawYGrid(svg, W, PAD, plotH, yMax);
+    if (mode === 'tokens' || mode === 'cost') {
+      const isCost = mode === 'cost';
+      const maxVal = isCost
+        ? Math.max(0.0001, ...turns.map((t) => (typeof t.cost?.usd === 'number' ? t.cost.usd : 0)))
+        : Math.max(1, ...turns.map((t) => t.total || 0));
+      const yMax = maxVal * 1.12;
+      drawYGrid(svg, W, PAD, plotH, yMax, isCost ? fmtMoneyAxis : fmtAxis);
 
       const stepW = plotW / turns.length;
-      const barW = Math.max(4, Math.min(22, stepW * 0.68));
+      const barW = Math.min(22, stepW * 0.72);
       const labelStep = Math.max(1, Math.ceil(turns.length / 7));
 
       turns.forEach((t, idx) => {
         const cx = PAD.left + stepW * (idx + 0.5);
         const x = cx - barW / 2;
-        const g = svgEl('g', { class: `chart-bar-group${t.isPeak ? ' is-peak' : ''}`, tabindex: '0' });
-        const topY = drawStackedBar(g, x, barW, PAD.top + plotH, plotH, yMax, t.cache || 0, t.input || 0, t.output || 0);
-        if (t.isPeak) {
-          g.append(svgEl('circle', { cx, cy: Math.max(PAD.top + 3, topY - 4), r: 2.5, class: 'peak-dot' }));
+        const isPeak = isCost ? Boolean(t.isCostPeak) : Boolean(t.isPeak);
+        const isPartial = isCost && t.cost?.status === 'partial';
+        const isUnpriced = isCost && t.cost?.status === 'unpriced';
+
+        const g = svgEl('g', {
+          class: `chart-bar-group${isPeak ? ' is-peak' : ''}${isPartial ? ' bar-partial' : ''}`,
+          tabindex: '0',
+        });
+
+        let topY = PAD.top + plotH;
+        if (!isCost) {
+          topY = drawStackedBar(g, x, barW, PAD.top + plotH, plotH, yMax, t.cache || 0, t.input || 0, t.output || 0);
+        } else if (!isUnpriced && typeof t.cost?.usd === 'number') {
+          topY = drawStackedBar(
+            g,
+            x,
+            barW,
+            PAD.top + plotH,
+            plotH,
+            yMax,
+            t.cost.cacheUsd || 0,
+            t.cost.inputUsd || 0,
+            t.cost.outputUsd || 0,
+          );
         }
+
+        if (isPeak) {
+          g.append(svgEl('circle', { cx, cy: Math.max(PAD.top + 3, topY - 4), r: 2.5, class: 'peak-dot' }));
+        } else if (isPartial || isUnpriced) {
+          g.append(svgEl('circle', { cx, cy: Math.max(PAD.top + 3, topY - 4), r: 2, class: 'partial-dot' }));
+        }
+
         g.append(svgEl('rect', { x: PAD.left + stepW * idx, y: PAD.top, width: stepW, height: plotH, fill: 'transparent', class: 'chart-hit' }));
-        attachTip(g, container, tipEl, [
-          { cls: 'tip-title', text: `#${t.turn} ${t.prompt || ''}`.trim() },
-          { text: `总计 ${fmtExact(t.total)} tok${t.isPeak ? '（最高）' : ''}` },
-          { text: `未命中 ${fmtTok(t.input)} · 缓存 ${fmtTok(t.cache)} · 输出 ${fmtTok(t.output)}` },
-          { text: `命中率 ${fmtPct(t.hitRate)}` },
-        ]);
+
+        const lines = [{ cls: 'tip-title', text: `#${t.turn} ${t.prompt || ''}`.trim() }];
+        if (isCost) {
+          lines.push({ text: `费用 ${fmtCostObj(t.cost)}${isPeak ? '（最高）' : ''}` });
+          if (typeof t.cost?.usd === 'number') {
+            lines.push({
+              text: `未命中 ${fmtMoneyShort(t.cost.inputUsd)} · 缓存 ${fmtMoneyShort(t.cost.cacheUsd)} · 输出 ${fmtMoneyShort(t.cost.outputUsd)}`,
+            });
+          }
+          lines.push({ text: `用量 ${fmtTok(t.total)} tok · 命中 ${fmtPct(t.hitRate)}` });
+          if (t.cost?.unpricedModels?.length) {
+            lines.push({ text: `未定价模型: ${t.cost.unpricedModels.join(', ')}` });
+          }
+        } else {
+          lines.push({ text: `总计 ${fmtExact(t.total)} tok${isPeak ? '（最高）' : ''}` });
+          lines.push({ text: `未命中 ${fmtTok(t.input)} · 缓存 ${fmtTok(t.cache)} · 输出 ${fmtTok(t.output)}` });
+          lines.push({ text: `费用 ${fmtCostObj(t.cost)} · 命中率 ${fmtPct(t.hitRate)}` });
+        }
+        attachTip(g, container, tipEl, lines);
         svg.append(g);
 
         if (compactAfterTurn.has(idx)) {
@@ -166,9 +220,9 @@
       });
 
       container.append(svg, tipEl, buildLegend([
-        { cls: 'bar-cache', label: '缓存' },
-        { cls: 'bar-input', label: '未命中' },
-        { cls: 'bar-output', label: '输出' },
+        { cls: 'bar-cache', label: isCost ? '缓存费' : '缓存' },
+        { cls: 'bar-input', label: isCost ? '未命中费' : '未命中' },
+        { cls: 'bar-output', label: isCost ? '输出费' : '输出' },
       ]));
       return;
     }
@@ -223,7 +277,7 @@
 
       if (idx === 0 || idx === turns.length - 1 || idx % labelStep === 0) {
         const lbl = svgEl('text', { x: p.x, y: H - 6, class: 'chart-axis-text', 'text-anchor': 'middle' });
-        lbl.textContent = `#${p.turn.turn}`;
+        lbl.textContent = `#${p.turn}`;
         svg.append(lbl);
       }
     });
@@ -244,17 +298,22 @@
     if (!container) return;
     const list = Array.isArray(series) ? series : [];
     const range = opts.range || '7d';
+    const metric = opts.metric === 'cost' ? 'cost' : 'tokens';
+    const isCost = metric === 'cost';
     const showHitRate = opts.showHitRate !== false;
     const fmtTok = opts.fmtTok || fmtAxis;
     const fmtExact = opts.fmtExact || ((n) => String(n ?? '—'));
     const fmtPct = opts.fmtPct || ((v) => `${Number(v || 0).toFixed(1)}%`);
+    const fmtCostObj = opts.fmtCostObj || ((c) => (typeof c?.usd === 'number' ? `$${c.usd.toFixed(4)}` : '未定价'));
+    const fmtMoneyAxis = opts.fmtMoneyAxis || ((usd) => `$${usd.toFixed(2)}`);
+    const fmtMoneyShort = opts.fmtMoneyShort || ((usd) => `$${Number(usd || 0).toFixed(4)}`);
 
     container.textContent = '';
     if (list.length === 0) return;
 
     const W = 360;
     const H = 154;
-    const PAD = { top: 14, right: showHitRate ? 30 : 10, bottom: 22, left: 38 };
+    const PAD = { top: 14, right: showHitRate ? 30 : 10, bottom: 22, left: isCost ? 44 : 38 };
     const plotW = W - PAD.left - PAD.right;
     const plotH = H - PAD.top - PAD.bottom;
 
@@ -264,13 +323,15 @@
       height: H,
       class: 'turn-chart-svg',
       role: 'img',
-      'aria-label': '历史 Token 趋势图',
+      'aria-label': isCost ? '历史费用趋势图' : '历史 Token 趋势图',
     });
     const tipEl = domEl('div', 'chart-tooltip hidden');
 
-    const maxTotal = Math.max(0, ...list.map((s) => s.total || 0));
-    const yMax = Math.max(1000, maxTotal * 1.12);
-    drawYGrid(svg, W, PAD, plotH, yMax);
+    const maxVal = isCost
+      ? Math.max(0, ...list.map((s) => (typeof s.cost?.usd === 'number' ? s.cost.usd : 0)))
+      : Math.max(0, ...list.map((s) => s.total || 0));
+    const yMax = isCost ? Math.max(0.0001, maxVal * 1.15) : Math.max(1000, maxVal * 1.12);
+    drawYGrid(svg, W, PAD, plotH, yMax, isCost ? fmtMoneyAxis : fmtAxis);
 
     if (showHitRate) {
       for (const pctVal of [0, 50, 100]) {
@@ -282,7 +343,7 @@
     }
 
     const stepW = plotW / list.length;
-    const barW = Math.max(3, Math.min(24, stepW * 0.68));
+    const barW = Math.min(24, stepW * 0.72);
     const showTick = (idx) => {
       if (range === '1d') return idx === 0 || idx === 6 || idx === 12 || idx === 18 || idx === 23;
       if (range === '7d') return true;
@@ -295,6 +356,8 @@
     list.forEach((slot, idx) => {
       const cx = PAD.left + stepW * (idx + 0.5);
       const x = cx - barW / 2;
+      const isPartial = isCost && slot.cost?.status === 'partial';
+      const isUnpriced = isCost && slot.cost?.status === 'unpriced';
 
       if (slot.isCurrent) {
         svg.append(svgEl('rect', {
@@ -307,19 +370,53 @@
         }));
       }
 
-      const g = svgEl('g', { class: `chart-bar-group${slot.isCurrent ? ' is-current' : ''}`, tabindex: '0' });
-      drawStackedBar(g, x, barW, PAD.top + plotH, plotH, yMax, slot.cache || 0, slot.input || 0, slot.output || 0);
+      const g = svgEl('g', {
+        class: `chart-bar-group${slot.isCurrent ? ' is-current' : ''}${isPartial ? ' bar-partial' : ''}`,
+        tabindex: '0',
+      });
+
+      let topY = PAD.top + plotH;
+      if (!isCost) {
+        topY = drawStackedBar(g, x, barW, PAD.top + plotH, plotH, yMax, slot.cache || 0, slot.input || 0, slot.output || 0);
+      } else if (!isUnpriced && typeof slot.cost?.usd === 'number') {
+        topY = drawStackedBar(
+          g,
+          x,
+          barW,
+          PAD.top + plotH,
+          plotH,
+          yMax,
+          slot.cost.cacheUsd || 0,
+          slot.cost.inputUsd || 0,
+          slot.cost.outputUsd || 0,
+        );
+      }
+
+      if (isPartial || (isUnpriced && slot.total > 0)) {
+        g.append(svgEl('circle', { cx, cy: Math.max(PAD.top + 3, topY - 4), r: 2, class: 'partial-dot' }));
+      }
       g.append(svgEl('rect', { x: PAD.left + stepW * idx, y: PAD.top, width: stepW, height: plotH, fill: 'transparent', class: 'chart-hit' }));
 
       const titleText = range === '1d'
         ? `${slot.key.slice(0, 10)} ${slot.label}:00–${slot.label}:59${slot.isCurrent ? '（当前）' : ''}`
         : `${slot.key}${slot.isCurrent ? '（今日）' : ''}`;
-      const tipLines = [
-        { cls: 'tip-title', text: titleText },
-        { text: `总计 ${fmtExact(slot.total)} tok` },
-        { text: `未命中 ${fmtTok(slot.input)} · 缓存 ${fmtTok(slot.cache)} · 输出 ${fmtTok(slot.output)}` },
-        { text: `命中率 ${fmtPct(slot.hitRate)}` },
-      ];
+      const tipLines = [{ cls: 'tip-title', text: titleText }];
+      if (isCost) {
+        tipLines.push({ text: `费用 ${fmtCostObj(slot.cost)}` });
+        if (typeof slot.cost?.usd === 'number') {
+          tipLines.push({
+            text: `未命中 ${fmtMoneyShort(slot.cost.inputUsd)} · 缓存 ${fmtMoneyShort(slot.cost.cacheUsd)} · 输出 ${fmtMoneyShort(slot.cost.outputUsd)}`,
+          });
+        }
+        tipLines.push({ text: `用量 ${fmtExact(slot.total)} tok · 命中率 ${fmtPct(slot.hitRate)}` });
+        if (slot.cost?.unpricedModels?.length) {
+          tipLines.push({ text: `未定价: ${slot.cost.unpricedModels.join(', ')}` });
+        }
+      } else {
+        tipLines.push({ text: `总计 ${fmtExact(slot.total)} tok` });
+        tipLines.push({ text: `未命中 ${fmtTok(slot.input)} · 缓存 ${fmtTok(slot.cache)} · 输出 ${fmtTok(slot.output)}` });
+        tipLines.push({ text: `费用 ${fmtCostObj(slot.cost)} · 命中率 ${fmtPct(slot.hitRate)}` });
+      }
       if (range !== '1d') {
         tipLines.push({ text: `活跃会话 ${slot.conversations || 0} 个` });
       }
@@ -355,9 +452,9 @@
     }
 
     const legendItems = [
-      { cls: 'bar-cache', label: '缓存' },
-      { cls: 'bar-input', label: '未命中' },
-      { cls: 'bar-output', label: '输出' },
+      { cls: 'bar-cache', label: isCost ? '缓存费' : '缓存' },
+      { cls: 'bar-input', label: isCost ? '未命中费' : '未命中' },
+      { cls: 'bar-output', label: isCost ? '输出费' : '输出' },
     ];
     if (showHitRate) legendItems.push({ cls: 'line-hit', label: '命中率%' });
 
@@ -369,6 +466,7 @@
     const fmtTok = opts.fmtTok || fmtAxis;
     const fmtExact = opts.fmtExact || ((n) => String(n ?? '—'));
     const fmtPct = opts.fmtPct || ((v) => `${Number(v || 0).toFixed(1)}%`);
+    const fmtModelCost = opts.fmtModelCost || (() => '');
 
     container.textContent = '';
     const list = Array.isArray(models) ? models : [];
@@ -378,13 +476,14 @@
     }
 
     for (const m of list) {
+      const costStr = fmtModelCost(m.cost);
       const row = domEl('div', 'dist-row');
-      row.title = `未命中 ${fmtExact(m.input)} · 缓存 ${fmtExact(m.cache)} · 输出 ${fmtExact(m.output)} · 命中 ${fmtPct(m.hitRate)}`;
+      row.title = `未命中 ${fmtExact(m.input)} · 缓存 ${fmtExact(m.cache)} · 输出 ${fmtExact(m.output)} · 命中 ${fmtPct(m.hitRate)}${costStr ? ` · 费用 ${costStr}` : ''}`;
 
       const top = domEl('div', 'dist-top');
       top.append(
         domEl('span', 'dist-name', m.model),
-        domEl('span', 'dist-meta mono', `${fmtTok(m.total)} (${m.share.toFixed(0)}%) · 命中 ${fmtPct(m.hitRate)}`),
+        domEl('span', 'dist-meta mono', `${costStr ? `${costStr} · ` : ''}${fmtTok(m.total)} (${m.share.toFixed(0)}%) · 命中 ${fmtPct(m.hitRate)}`),
       );
 
       const track = domEl('div', 'rate-track');

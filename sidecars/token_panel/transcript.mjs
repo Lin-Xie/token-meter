@@ -1,10 +1,20 @@
+import { createHash } from 'node:crypto';
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, readdirSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
+import { calcBucketCost, calcModelCost, defaultPricingConfig, isOffPeakForModel, isSafeModelKey } from './pricing.mjs';
+import {
+  extractCodexRolloutModel,
+  parseCodexToolCall,
+  parseToolArgs,
+  parseToolCallDescriptor,
+  sniffExternalMcpResult,
+  unwrapJsonString,
+} from './providers.mjs';
+
+export { parseCodexToolCall };
 
 export const ID_RE = /^[0-9a-f-]{8,}$/i;
-const CODEX_TOOLS = new Set(['codex_exec', 'codex_reply', 'codex_review']);
-const DIRECT_CODEX_RE = /(?:^|_)(codex_exec|codex_reply|codex_review)$/i;
 export const ANCHOR_BYTES = 64;
 const ACTIVE_STALE_MS = 120_000;
 const RATE_LIMIT_TTL_MS = 30_000;
@@ -20,6 +30,27 @@ function addTok(bucket, inTok, cacheTok, outTok) {
   bucket.output += outTok ?? 0;
 }
 
+function addOffPeak(bucket, inTok, cacheTok, outTok) {
+  if (!bucket.offPeak) {
+    bucket.offPeak = { input: 0, cache: 0, output: 0 };
+  }
+  bucket.offPeak.input += inTok ?? 0;
+  bucket.offPeak.cache += cacheTok ?? 0;
+  bucket.offPeak.output += outTok ?? 0;
+}
+
+function addTokMap(mapObj, model, inTok, cacheTok, outTok, stepMs = 0) {
+  const raw = typeof model === 'string' && model.trim() ? model.trim() : '未知模型';
+  const key = isSafeModelKey(raw) ? raw : '未知模型';
+  if (!Object.prototype.hasOwnProperty.call(mapObj, key)) {
+    mapObj[key] = { input: 0, cache: 0, output: 0, hasData: false };
+  }
+  addTok(mapObj[key], inTok, cacheTok, outTok);
+  if (isOffPeakForModel(key, stepMs)) {
+    addOffPeak(mapObj[key], inTok, cacheTok, outTok);
+  }
+}
+
 export function safeReaddir(dir, pattern = null) {
   try {
     const entries = readdirSync(dir);
@@ -29,64 +60,14 @@ export function safeReaddir(dir, pattern = null) {
   }
 }
 
-function unwrapJsonString(val) {
-  if (typeof val !== 'string') return '';
-  const trimmed = val.trim();
-  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
-    try {
-      const parsed = JSON.parse(trimmed);
-      if (typeof parsed === 'string') return parsed.trim();
-    } catch {
-      // fall through
-    }
-  }
-  return trimmed;
-}
-
-function parseToolArgs(raw) {
-  if (!raw) return {};
-  if (typeof raw === 'string') {
-    try {
-      const parsed = JSON.parse(raw);
-      return parsed && typeof parsed === 'object' ? parsed : {};
-    } catch {
-      return {};
-    }
-  }
-  return typeof raw === 'object' ? raw : {};
-}
-
-/**
- * Normalize a tool call into `{ tool, args }` when it targets a Codex CLI tool.
- * Supports both `call_mcp_tool` wrappers (with optional JSON-encoded args) and direct tool names.
- */
-export function parseCodexToolCall(tool) {
-  if (!tool || typeof tool !== 'object') return null;
-  const name = unwrapJsonString(tool.name);
-  const args = parseToolArgs(tool.args);
-
-  if (name === 'call_mcp_tool') {
-    const serverName = unwrapJsonString(args.ServerName);
-    const toolName = unwrapJsonString(args.ToolName).toLowerCase();
-    if (CODEX_TOOLS.has(toolName) && (!serverName || /codex/i.test(serverName))) {
-      return { tool: toolName, args: parseToolArgs(args.Arguments) };
-    }
-    return null;
-  }
-
-  const m = DIRECT_CODEX_RE.exec(name);
-  if (m) {
-    return { tool: m[1].toLowerCase(), args };
-  }
-  return null;
-}
-
 /**
  * Infer a default context window limit (in tokens) from a model identifier.
  */
 export function inferContextLimit(model) {
   const m = typeof model === 'string' ? model.trim().toLowerCase() : '';
   if (!m) return 1_000_000;
+  if (/(?:claude-(?:opus|sonnet|fable|mythos)-5|claude-opus-4-8|gpt-5\.[456]|gpt-6)/.test(m)) return 1_000_000;
+  if (/grok-4\.[567](?:-|$)/.test(m)) return 500_000;
   if (/(?:claude|gpt|o[134](?:-|$)|codex)/.test(m)) return 200_000;
   if (/gemini[-_\s]?[234]/.test(m)) return 1_000_000;
   return 1_000_000;
@@ -118,17 +99,15 @@ function freshState() {
     subagentHints: new Map(),
     codexCalls: [],
     codexMisses: [],
+    codexJobs: new Map(),
+    externalCalls: [],
     pendingTools: [],
-    byModel: {},
+    byModel: Object.create(null),
   };
 }
 
-function addModelUsage(state, step, inTok, cacheTok, outTok) {
-  const model = typeof step.model === 'string' && step.model.trim() ? step.model.trim() : '未知模型';
-  if (!state.byModel[model]) {
-    state.byModel[model] = { input: 0, cache: 0, output: 0, hasData: false };
-  }
-  addTok(state.byModel[model], inTok, cacheTok, outTok);
+function addModelUsage(state, step, inTok, cacheTok, outTok, stepMs = 0) {
+  addTokMap(state.byModel, step.model, inTok, cacheTok, outTok, stepMs);
 }
 
 export function extractJsonObject(content, fromIndex = 0) {
@@ -162,11 +141,150 @@ export function extractJsonObject(content, fromIndex = 0) {
   return null;
 }
 
-function applyStep(state, step) {
+export function isStepContentTruncated(step) {
+  if (!step || typeof step !== 'object') return false;
+  if (Array.isArray(step.truncated_fields) && step.truncated_fields.includes('content')) return true;
+  return typeof step.content === 'string' && /<truncated \d+ bytes>/i.test(step.content);
+}
+
+/**
+ * Lazily resolve full step objects from a sibling `transcript_full.jsonl` when `transcript.jsonl` is truncated.
+ */
+export function createFullTranscriptResolver(transcriptPath) {
+  let indexCache = undefined;
+  return (step, lineIndex = null) => {
+    if (indexCache === undefined) {
+      indexCache = null;
+      if (typeof transcriptPath === 'string' && basename(transcriptPath) === 'transcript.jsonl') {
+        const fullPath = join(dirname(transcriptPath), 'transcript_full.jsonl');
+        if (existsSync(fullPath)) {
+          try {
+            const raw = readFileSync(fullPath, 'utf-8');
+            const byStepIndex = new Map();
+            const byLineIndex = new Map();
+            let idx = 0;
+            for (const line of raw.split(/\r?\n/)) {
+              const trimmed = line.trim();
+              if (!trimmed) continue;
+              try {
+                const parsed = JSON.parse(trimmed);
+                if (parsed && typeof parsed === 'object') {
+                  byLineIndex.set(idx, parsed);
+                  if (Number.isInteger(parsed.step_index)) {
+                    byStepIndex.set(parsed.step_index, parsed);
+                  }
+                }
+              } catch {
+                // Skip malformed line in transcript_full.jsonl
+              }
+              idx += 1;
+            }
+            indexCache = { byStepIndex, byLineIndex };
+          } catch {
+            indexCache = null;
+          }
+        }
+      }
+    }
+    if (!indexCache) return null;
+    if (Number.isInteger(step?.step_index) && indexCache.byStepIndex.has(step.step_index)) {
+      return indexCache.byStepIndex.get(step.step_index);
+    }
+    if (Number.isInteger(lineIndex) && indexCache.byLineIndex.has(lineIndex)) {
+      return indexCache.byLineIndex.get(lineIndex);
+    }
+    return null;
+  };
+}
+
+/**
+ * Salvage Codex metadata and usage from middle-truncated tool output when full transcript is unavailable.
+ */
+export function extractCodexFieldsFromTruncated(content) {
+  if (typeof content !== 'string' || !content) return null;
+
+  const sidMatch = /"session_id"\s*:\s*"([^"\r\n]+)"/.exec(content);
+  const modelMatch = /"model"\s*:\s*"([^"\r\n]+)"/.exec(content);
+
+  let jobId = null;
+  for (const m of content.matchAll(/"job_id"\s*:\s*"([^"\r\n]+)"/g)) {
+    jobId = m[1];
+  }
+  let status = null;
+  for (const m of content.matchAll(/"status"\s*:\s*"([^"\r\n]+)"/g)) {
+    status = m[1];
+  }
+
+  let usage = null;
+  const usageStarts = [...content.matchAll(/"usage"\s*:\s*\{/g)];
+  for (let i = usageStarts.length - 1; i >= 0; i -= 1) {
+    const m = usageStarts[i];
+    const braceIdx = m.index + m[0].length - 1;
+    const candidate = extractJsonObject(content, braceIdx);
+    if (
+      candidate &&
+      typeof candidate === 'object' &&
+      !Array.isArray(candidate) &&
+      (num(candidate.input_tokens) !== null ||
+        num(candidate.cached_input_tokens) !== null ||
+        num(candidate.output_tokens) !== null)
+    ) {
+      usage = candidate;
+      break;
+    }
+  }
+
+  const session_id = sidMatch ? sidMatch[1].trim() : null;
+  const model = modelMatch ? modelMatch[1].trim() : null;
+  if (!session_id && !jobId && !status && !model && !usage) return null;
+  return { session_id, job_id: jobId, status, model, usage };
+}
+
+/**
+ * Parse a Codex step payload, falling back to sibling `transcript_full.jsonl` and truncated field salvage.
+ */
+export function parseCodexStepPayload(step, lineIndex = null, resolveFullStep = null) {
+  let effectiveStep = step;
+  let content = typeof step?.content === 'string' ? step.content : '';
+  let obj = extractJsonObject(content);
+
+  if (!obj && isStepContentTruncated(step) && typeof resolveFullStep === 'function') {
+    const fullStep = resolveFullStep(step, lineIndex);
+    if (fullStep && typeof fullStep.content === 'string') {
+      effectiveStep = fullStep;
+      content = fullStep.content;
+      obj = extractJsonObject(content);
+    }
+  }
+
+  if (!obj) {
+    obj = extractCodexFieldsFromTruncated(content);
+  }
+  return { obj, content, effectiveStep };
+}
+
+function popMatchingPendingTool(pendingTools, step) {
+  if (!Array.isArray(pendingTools) || pendingTools.length === 0) return null;
+  const stepCallId = unwrapJsonString(step?.tool_call_id || step?.call_id || '');
+  if (stepCallId) {
+    const idx = pendingTools.findIndex((t) => {
+      const tid = unwrapJsonString(t?.id || t?.call_id || t?.tool_call_id || '');
+      return tid && tid === stepCallId;
+    });
+    return idx >= 0 ? pendingTools.splice(idx, 1)[0] : null;
+  }
+  if (step?.status === 'CANCELED' && pendingTools.length > 1) {
+    return null;
+  }
+  return pendingTools.shift();
+}
+
+function applyStep(state, step, { lineIndex = null, resolveFullStep = null } = {}) {
   if (!step || typeof step !== 'object') return;
   const type = step.type;
   const stepMs = Date.parse(step.created_at || '');
   if (Number.isFinite(stepMs)) state.lastStepMs = stepMs;
+  const effectiveMs = Number.isFinite(stepMs) ? stepMs : state.lastStepMs;
   state.hasRunningStep = step.status === 'RUNNING';
 
   const inTok = num(step.input_tokens);
@@ -184,6 +302,7 @@ function applyStep(state, step) {
       input: 0,
       cache: 0,
       output: 0,
+      byModel: Object.create(null),
       hasData: false,
       hasPlanner: false,
       active: false,
@@ -205,7 +324,7 @@ function applyStep(state, step) {
     let ctxNow = null;
     if (hasTok) {
       addTok(state.main, inTok, cacheTok, outTok);
-      addModelUsage(state, step, inTok, cacheTok, outTok);
+      addModelUsage(state, step, inTok, cacheTok, outTok, effectiveMs);
       ctxNow = (inTok ?? 0) + (cacheTok ?? 0);
       if (state.compactedSinceLastPlanner) {
         for (let i = state.timeline.length - 1; i >= 0; i -= 1) {
@@ -230,6 +349,7 @@ function applyStep(state, step) {
       if (modelName) state.currentTurn.models.add(modelName);
       if (hasTok) {
         addTok(state.currentTurn, inTok, cacheTok, outTok);
+        addTokMap(state.currentTurn.byModel, modelName || '未知模型', inTok, cacheTok, outTok, effectiveMs);
         state.currentTurn.contextEnd = ctxNow;
         state.currentTurn.contextPeak = state.currentTurn.contextPeak === null
           ? ctxNow
@@ -241,7 +361,7 @@ function applyStep(state, step) {
 
   if (hasTok) {
     addTok(state.main, inTok, cacheTok, outTok);
-    addModelUsage(state, step, inTok, cacheTok, outTok);
+    addModelUsage(state, step, inTok, cacheTok, outTok, effectiveMs);
   }
 
   if (type === 'CHECKPOINT') {
@@ -263,35 +383,75 @@ function applyStep(state, step) {
     return;
   }
 
-  if (type === 'ERROR_MESSAGE' || step.status === 'CANCELED') {
+  if (type === 'ERROR_MESSAGE' || (type !== 'GENERIC' && step.status === 'CANCELED')) {
     if (state.currentTurn) state.currentTurn.active = false;
     state.pendingTools = [];
     return;
   }
 
   if (type === 'GENERIC') {
-    const tool = state.pendingTools.length > 0 ? state.pendingTools.shift() : null;
+    const tool = popMatchingPendingTool(state.pendingTools, step);
     if (state.currentTurn && state.pendingTools.length === 0 && step.status !== 'RUNNING') {
       state.currentTurn.active = false;
+    }
+    if (step.status === 'CANCELED' || step.status === 'ERROR') {
+      return;
     }
     const content = typeof step.content === 'string' ? step.content : '';
     const codexCall = parseCodexToolCall(tool);
 
     if (codexCall) {
-      const obj = extractJsonObject(content);
+      const { obj, content: resolvedContent } = parseCodexStepPayload(step, lineIndex, resolveFullStep);
+      const args = codexCall.args || {};
+      const jobId =
+        (typeof obj?.job_id === 'string' && obj.job_id.trim()) ||
+        unwrapJsonString(args.job_id) ||
+        null;
+      const jobMeta = jobId ? state.codexJobs.get(jobId) || null : null;
+
+      const argModel = unwrapJsonString(args.model) || jobMeta?.model || null;
+      const respModel =
+        (typeof obj?.model === 'string' && obj.model.trim()) ||
+        (typeof obj?.response?.model === 'string' && obj.response.model.trim()) ||
+        argModel ||
+        null;
+
+      const respSid = typeof obj?.session_id === 'string' && obj.session_id.trim()
+        ? obj.session_id.trim()
+        : null;
+      const rawArgSid = unwrapJsonString(args.session_id);
+      const sessionId =
+        respSid ||
+        jobMeta?.sessionId ||
+        (rawArgSid && ID_RE.test(rawArgSid) ? rawArgSid : null);
+
+      const isRunning = obj?.status === 'running';
+      const effectiveTool = jobMeta?.tool || codexCall.tool;
+      const effectiveCwd = unwrapJsonString(args.cwd) || jobMeta?.cwd || '';
+      const effectivePrompt = unwrapJsonString(args.prompt) || jobMeta?.prompt || '';
+
+      if (isRunning && jobId && !state.codexJobs.has(jobId)) {
+        state.codexJobs.set(jobId, {
+          tool: effectiveTool,
+          model: respModel,
+          cwd: effectiveCwd,
+          prompt: effectivePrompt,
+          sessionId,
+        });
+      }
+
       const u = obj?.usage;
       let recorded = false;
       if (u && typeof u === 'object') {
         const ci = num(u.input_tokens);
         const cc = num(u.cached_input_tokens);
         const co = num(u.output_tokens);
-        if (ci !== null || cc !== null || co !== null) {
-          const sid = typeof obj?.session_id === 'string' && obj.session_id.trim()
-            ? obj.session_id.trim()
-            : null;
+        if ((ci !== null || cc !== null || co !== null) && ((ci ?? 0) + (cc ?? 0) + (co ?? 0) > 0)) {
           state.codexCalls.push({
-            tool: codexCall.tool,
-            sessionId: sid,
+            tool: effectiveTool,
+            sessionId,
+            jobId,
+            model: respModel,
             input: ci ?? 0,
             cached: cc ?? 0,
             output: co ?? 0,
@@ -300,16 +460,25 @@ function applyStep(state, step) {
         }
       }
       if (!recorded) {
-        const args = codexCall.args;
+        if (isRunning && jobId) {
+          const existingMiss = state.codexMisses.find((m) => m.jobId === jobId && m.isRunning);
+          if (existingMiss) {
+            if (!existingMiss.sessionId && sessionId) existingMiss.sessionId = sessionId;
+            if (!existingMiss.model && respModel) existingMiss.model = respModel;
+            return;
+          }
+        }
         const startMs = Date.parse(step.created_at || '');
-        const completedMatch = /^Completed At:\s*(.+)$/m.exec(content);
+        const completedMatch = /^Completed At:\s*(.+)$/m.exec(resolvedContent);
         const endMs = completedMatch ? Date.parse(completedMatch[1].trim()) : NaN;
-        const rawSid = unwrapJsonString(args.session_id);
         state.codexMisses.push({
-          tool: codexCall.tool,
-          sessionId: rawSid && ID_RE.test(rawSid) ? rawSid : null,
-          cwd: unwrapJsonString(args.cwd),
-          prompt: unwrapJsonString(args.prompt),
+          tool: effectiveTool,
+          sessionId,
+          jobId,
+          isRunning,
+          model: respModel,
+          cwd: effectiveCwd,
+          prompt: effectivePrompt,
           startMs: Number.isFinite(startMs) ? startMs : null,
           endMs: Number.isFinite(endMs) ? endMs : null,
         });
@@ -330,7 +499,25 @@ function applyStep(state, step) {
         if (role && !state.subagentHints.has(cid)) {
           state.subagentHints.set(cid, { label: role });
         }
+        return;
       }
+    }
+
+    let ext = sniffExternalMcpResult(tool, step);
+    if (!ext && isStepContentTruncated(step) && typeof resolveFullStep === 'function') {
+      const desc = parseToolCallDescriptor(tool);
+      if (desc?.isMcp) {
+        const fullStep = resolveFullStep(step, lineIndex);
+        if (fullStep) {
+          ext = sniffExternalMcpResult(tool, fullStep, desc);
+        }
+      }
+    }
+    if (ext) {
+      state.externalCalls.push({
+        ...ext,
+        ts: Number.isFinite(stepMs) ? stepMs : 0,
+      });
     }
   }
 }
@@ -404,13 +591,16 @@ export class TranscriptStore {
             size: 0,
             ino,
             offset: 0,
+            lineCount: 0,
             headAnchor: Buffer.alloc(0),
             tailAnchor: Buffer.alloc(0),
             state: freshState(),
           };
+      if (typeof entry.lineCount !== 'number') entry.lineCount = 0;
 
       const toRead = st.size - entry.offset;
       if (toRead > 0) {
+        const resolveFullStep = createFullTranscriptResolver(filePath);
         const chunk = readExact(fd, toRead, entry.offset);
         let start = 0;
         while (start < chunk.length) {
@@ -419,17 +609,19 @@ export class TranscriptStore {
             const line = chunk.subarray(start, nl).toString('utf-8').trim();
             if (line) {
               try {
-                applyStep(entry.state, JSON.parse(line));
+                applyStep(entry.state, JSON.parse(line), { lineIndex: entry.lineCount, resolveFullStep });
               } catch {
                 // Skip malformed line so one bad record never breaks stats.
               }
+              entry.lineCount += 1;
             }
             start = nl + 1;
           } else {
             const tailStr = chunk.subarray(start).toString('utf-8').trim();
             if (tailStr) {
               try {
-                applyStep(entry.state, JSON.parse(tailStr));
+                applyStep(entry.state, JSON.parse(tailStr), { lineIndex: entry.lineCount, resolveFullStep });
+                entry.lineCount += 1;
                 start = chunk.length;
               } catch {
                 // Torn write at EOF; rewind committed offset to retry on next poll.
@@ -606,6 +798,9 @@ function readCodexRollout(filePath) {
   let cwd = '';
   const prompts = [];
   let lastUsage = null;
+  let currentModel = null;
+  let prevTotal = { input: 0, cached: 0, output: 0 };
+  const byModel = Object.create(null);
 
   for (const line of raw.split(/\r?\n/)) {
     if (!line.trim()) continue;
@@ -615,6 +810,9 @@ function readCodexRollout(filePath) {
     } catch {
       continue;
     }
+    const foundModel = extractCodexRolloutModel(entry);
+    if (foundModel) currentModel = foundModel;
+
     if (entry?.type === 'session_meta' && entry.payload) {
       const sid = extractCodexSessionId(entry.payload);
       if (sid) sessionId = sid;
@@ -640,12 +838,32 @@ function readCodexRollout(filePath) {
         const cc = num(u.cached_input_tokens);
         const co = num(u.output_tokens);
         if (ci !== null || cc !== null || co !== null) {
-          lastUsage = { input: ci ?? 0, cached: cc ?? 0, output: co ?? 0 };
+          const nIn = ci ?? prevTotal.input;
+          const nCached = cc ?? prevTotal.cached;
+          const nOut = co ?? prevTotal.output;
+          const dIn = Math.max(0, nIn - prevTotal.input);
+          const dCached = Math.max(0, nCached - prevTotal.cached);
+          const dOut = Math.max(0, nOut - prevTotal.output);
+          prevTotal = {
+            input: Math.max(prevTotal.input, nIn),
+            cached: Math.max(prevTotal.cached, nCached),
+            output: Math.max(prevTotal.output, nOut),
+          };
+          if (dIn > 0 || dCached > 0 || dOut > 0) {
+            const mKey = currentModel && isSafeModelKey(currentModel) ? currentModel.trim() : '未知模型';
+            if (!Object.prototype.hasOwnProperty.call(byModel, mKey)) {
+              byModel[mKey] = { input: 0, cached: 0, output: 0 };
+            }
+            byModel[mKey].input += dIn;
+            byModel[mKey].cached += dCached;
+            byModel[mKey].output += dOut;
+          }
+          lastUsage = { input: prevTotal.input, cached: prevTotal.cached, output: prevTotal.output };
         }
       }
     }
   }
-  return { sessionId, timestampMs, cwd, prompts, lastUsage };
+  return { sessionId, timestampMs, cwd, prompts, lastUsage, model: currentModel, byModel };
 }
 
 function resolveCodexMisses(misses, existingCalls, env = process.env) {
@@ -655,6 +873,7 @@ function resolveCodexMisses(misses, existingCalls, env = process.env) {
   if (!existsSync(sessionsDir)) return [];
 
   const usedSessionIds = new Set(existingCalls.map((c) => c.sessionId).filter(Boolean));
+  const completedJobIds = new Set(existingCalls.map((c) => c.jobId).filter(Boolean));
   const dateKeys = new Set();
   for (const m of misses) {
     if (m.sessionId || m.startMs === null) continue;
@@ -687,12 +906,33 @@ function resolveCodexMisses(misses, existingCalls, env = process.env) {
 
   const resolved = [];
   for (const miss of misses) {
+    if (
+      miss.isRunning &&
+      ((miss.sessionId && usedSessionIds.has(miss.sessionId)) ||
+        (miss.jobId && completedJobIds.has(miss.jobId)))
+    ) {
+      continue;
+    }
     if (miss.sessionId) {
-      const targetFile = allFiles.find((fp) => fp.endsWith(`-${miss.sessionId}.jsonl`));
-      const data = targetFile ? getParsed(targetFile) : null;
-      if (data?.lastUsage) {
+      if (miss.tool !== 'codex_reply' && usedSessionIds.has(miss.sessionId)) continue;
+      const matchingFiles = allFiles.filter((fp) => fp.endsWith(`-${miss.sessionId}.jsonl`));
+      let bestData = null;
+      for (const fp of matchingFiles) {
+        const d = getParsed(fp);
+        if (!d?.lastUsage) continue;
+        if (!bestData || isBetterCodexSnapshot(d.lastUsage, bestData.lastUsage)) {
+          bestData = d;
+        }
+      }
+      if (bestData?.lastUsage) {
         usedSessionIds.add(miss.sessionId);
-        resolved.push({ tool: miss.tool, sessionId: miss.sessionId, ...data.lastUsage });
+        resolved.push({
+          tool: miss.tool,
+          sessionId: miss.sessionId,
+          model: bestData.model || miss.model || null,
+          byModel: bestData.byModel,
+          ...bestData.lastUsage,
+        });
       }
       continue;
     }
@@ -714,13 +954,75 @@ function resolveCodexMisses(misses, existingCalls, env = process.env) {
       candidates.push(data);
     }
 
-    if (candidates.length === 1) {
-      const match = candidates[0];
-      usedSessionIds.add(match.sessionId);
-      resolved.push({ tool: miss.tool, sessionId: match.sessionId, ...match.lastUsage });
+    if (candidates.length > 0) {
+      const bySid = new Map();
+      for (const c of candidates) {
+        const prev = bySid.get(c.sessionId);
+        if (!prev || isBetterCodexSnapshot({ ...c.lastUsage, model: c.model, byModel: c.byModel }, { ...prev.lastUsage, model: prev.model, byModel: prev.byModel })) {
+          bySid.set(c.sessionId, c);
+        }
+      }
+      if (bySid.size === 1) {
+        const match = [...bySid.values()][0];
+        usedSessionIds.add(match.sessionId);
+        resolved.push({
+          tool: miss.tool,
+          sessionId: match.sessionId,
+          model: match.model || miss.model || null,
+          byModel: match.byModel,
+          ...match.lastUsage,
+        });
+      }
     }
   }
   return resolved;
+}
+
+/**
+ * Return cloned Codex calls with missing `model` populated from rollout logs (without mutating cached state or altering call token totals).
+ */
+function enrichCodexModelsFromRollouts(calls, env = process.env) {
+  const missing = calls.filter((c) => c.sessionId && !c.model && !c.byModel);
+  if (missing.length === 0) return calls.map((c) => ({ ...c }));
+  const codexHome = env.CODEX_HOME || join(homedir(), '.codex');
+  const sessionsDir = join(codexHome, 'sessions');
+  if (!existsSync(sessionsDir)) return calls.map((c) => ({ ...c }));
+  const allFiles = listCodexRolloutFiles(sessionsDir, null);
+  const bySid = new Map();
+  for (const c of missing) {
+    if (bySid.has(c.sessionId)) continue;
+    const fp = allFiles.find((f) => f.endsWith(`-${c.sessionId}.jsonl`));
+    bySid.set(c.sessionId, fp ? readCodexRollout(fp) : null);
+  }
+  return calls.map((c) => {
+    if (c.sessionId && !c.model && !c.byModel) {
+      const info = bySid.get(c.sessionId);
+      if (info?.model) {
+        return { ...c, model: info.model };
+      }
+    }
+    return { ...c };
+  });
+}
+
+function codexModelRichness(snap) {
+  if (!snap) return 0;
+  const hasKnownByModel =
+    snap.byModel &&
+    Object.keys(snap.byModel).some((k) => k && k !== '未知模型');
+  if (hasKnownByModel) return 2;
+  if (snap.model && snap.model !== '未知模型') return 1;
+  return 0;
+}
+
+function isBetterCodexSnapshot(candidate, current) {
+  if (!current) return true;
+  const candScore = (candidate.input || 0) + (candidate.output || 0);
+  const curScore = (current.input || 0) + (current.output || 0);
+  if (candScore !== curScore) return candScore > curScore;
+  if ((candidate.output || 0) !== (current.output || 0)) return (candidate.output || 0) > (current.output || 0);
+  if ((candidate.cached || 0) !== (current.cached || 0)) return (candidate.cached || 0) > (current.cached || 0);
+  return codexModelRichness(candidate) > codexModelRichness(current);
 }
 
 /** Clear the in-memory Codex rate-limits cache (primarily for tests). */
@@ -827,13 +1129,196 @@ function mergeModelMap(target, src) {
     acc.input += m.input || 0;
     acc.cache += m.cache || 0;
     acc.output += m.output || 0;
+    if (m.offPeak) {
+      addOffPeak(acc, m.offPeak.input, m.offPeak.cache, m.offPeak.output);
+    }
   }
 }
 
+function buildModelsList(modelMapOrObj, pricingCfg) {
+  const entries = modelMapOrObj instanceof Map ? [...modelMapOrObj.entries()] : Object.entries(modelMapOrObj || {});
+  return entries
+    .filter(([model]) => model !== '未知模型')
+    .map(([model, m]) => {
+      const input = m.input ?? m.uncachedInput ?? 0;
+      const cache = m.cache ?? m.cached ?? 0;
+      const output = m.output ?? 0;
+      const cacheWrite = m.cacheWrite ?? 0;
+      const cost = calcModelCost(model, { input, cache, output, offPeak: m.offPeak }, pricingCfg);
+      if (cacheWrite > 0) {
+        cost.hasCacheWrite = true;
+        if (cost.priced) cost.status = 'partial';
+      }
+      return {
+        model,
+        input,
+        cache,
+        output,
+        cacheWrite,
+        total: input + cache + output + cacheWrite,
+        hitRate: calcHitRate(cache, input),
+        cost,
+      };
+    })
+    .filter((m) => m.total > 0)
+    .sort((a, b) => b.total - a.total);
+}
+
+function aggregateExternalMcpCalls(externalCalls, pricingCfg) {
+  // Strict total order: valid timestamps first in ascending order, missing timestamps last, tie-broken by original index
+  const ordered = externalCalls
+    .map((c, idx) => ({ c, idx }))
+    .sort((a, b) => {
+      const ta = a.c.ts > 0 ? a.c.ts : Number.MAX_SAFE_INTEGER;
+      const tb = b.c.ts > 0 ? b.c.ts : Number.MAX_SAFE_INTEGER;
+      return ta !== tb ? ta - tb : a.idx - b.idx;
+    })
+    .map((x) => x.c);
+
+  const byProvider = new Map();
+  for (const call of ordered) {
+    if (!byProvider.has(call.providerId)) {
+      byProvider.set(call.providerId, {
+        id: call.providerId,
+        displayName: call.displayName,
+        kind: 'mcp',
+        calls: 0,
+        cumPrevBySid: new Map(),
+        seenRespKeys: new Set(),
+        seenCallKeys: new Set(),
+        uncachedInput: 0,
+        cached: 0,
+        output: 0,
+        cacheWrite: 0,
+        byModel: new Map(),
+        hasUnknownModel: false,
+        hasCacheWrite: false,
+      });
+    }
+    const g = byProvider.get(call.providerId);
+
+    // Separate cumulative watermark updates from duplicate-bill prevention when sharing respKey
+    if (call.respKey && g.seenRespKeys.has(call.respKey)) {
+      if (call.isCumulative && call.sessionId) {
+        const prev = g.cumPrevBySid.get(call.sessionId) || { uncachedInput: 0, cached: 0, output: 0, cacheWrite: 0 };
+        g.cumPrevBySid.set(call.sessionId, {
+          uncachedInput: Math.max(prev.uncachedInput, call.uncachedInput),
+          cached: Math.max(prev.cached, call.cached),
+          output: Math.max(prev.output, call.output),
+          cacheWrite: Math.max(prev.cacheWrite, call.cacheWrite || 0),
+        });
+      }
+      continue;
+    }
+    if (call.respKey) g.seenRespKeys.add(call.respKey);
+
+    let addIn = call.uncachedInput;
+    let addCached = call.cached;
+    let addOut = call.output;
+    let addCacheWrite = call.cacheWrite || 0;
+
+    if (call.isCumulative && call.sessionId) {
+      const prev = g.cumPrevBySid.get(call.sessionId) || { uncachedInput: 0, cached: 0, output: 0, cacheWrite: 0 };
+      addIn = Math.max(0, call.uncachedInput - prev.uncachedInput);
+      addCached = Math.max(0, call.cached - prev.cached);
+      addOut = Math.max(0, call.output - prev.output);
+      addCacheWrite = Math.max(0, (call.cacheWrite || 0) - prev.cacheWrite);
+      g.cumPrevBySid.set(call.sessionId, {
+        uncachedInput: Math.max(prev.uncachedInput, call.uncachedInput),
+        cached: Math.max(prev.cached, call.cached),
+        output: Math.max(prev.output, call.output),
+        cacheWrite: Math.max(prev.cacheWrite, call.cacheWrite || 0),
+      });
+      g.calls += 1;
+    } else if (call.callKey) {
+      if (g.seenCallKeys.has(call.callKey)) continue;
+      g.seenCallKeys.add(call.callKey);
+      if (call.sessionId) {
+        const prev = g.cumPrevBySid.get(call.sessionId) || { uncachedInput: 0, cached: 0, output: 0, cacheWrite: 0 };
+        g.cumPrevBySid.set(call.sessionId, {
+          uncachedInput: Math.max(prev.uncachedInput, call.uncachedInput),
+          cached: Math.max(prev.cached, call.cached),
+          output: Math.max(prev.output, call.output),
+          cacheWrite: Math.max(prev.cacheWrite, call.cacheWrite || 0),
+        });
+      }
+      g.calls += 1;
+    } else {
+      if (call.sessionId) {
+        const prev = g.cumPrevBySid.get(call.sessionId) || { uncachedInput: 0, cached: 0, output: 0, cacheWrite: 0 };
+        g.cumPrevBySid.set(call.sessionId, {
+          uncachedInput: Math.max(prev.uncachedInput, call.uncachedInput),
+          cached: Math.max(prev.cached, call.cached),
+          output: Math.max(prev.output, call.output),
+          cacheWrite: Math.max(prev.cacheWrite, call.cacheWrite || 0),
+        });
+      }
+      g.calls += 1;
+    }
+
+    if (addCacheWrite > 0) g.hasCacheWrite = true;
+    g.uncachedInput += addIn;
+    g.cached += addCached;
+    g.output += addOut;
+    g.cacheWrite += addCacheWrite;
+
+    if (addIn + addCached + addOut + addCacheWrite > 0) {
+      const rawModel = call.model || '未知模型';
+      const mKey = isSafeModelKey(rawModel) ? rawModel : '未知模型';
+      if (mKey === '未知模型') g.hasUnknownModel = true;
+      if (!g.byModel.has(mKey)) {
+        g.byModel.set(mKey, { input: 0, cache: 0, output: 0, cacheWrite: 0 });
+      }
+      const mb = g.byModel.get(mKey);
+      mb.input += addIn;
+      mb.cache += addCached;
+      mb.output += addOut;
+      mb.cacheWrite += addCacheWrite;
+      const effectiveModel = mKey === '未知模型' ? (pricingCfg?.providerDefaultModels?.[g.id] || null) : mKey;
+      if (isOffPeakForModel(effectiveModel, call.ts)) {
+        addOffPeak(mb, addIn, addCached, addOut);
+      }
+    }
+  }
+
+  const out = [];
+  for (const g of byProvider.values()) {
+    const total = g.uncachedInput + g.cached + g.output + g.cacheWrite;
+    if (total <= 0) continue;
+
+    const defaultModel = pricingCfg?.providerDefaultModels?.[g.id] || null;
+    const cost = calcBucketCost(g.byModel, pricingCfg, { fallbackModel: defaultModel });
+    const models = buildModelsList(g.byModel, pricingCfg);
+
+    out.push({
+      id: g.id,
+      displayName: g.displayName,
+      kind: 'mcp',
+      calls: g.calls,
+      uncachedInput: g.uncachedInput,
+      cached: g.cached,
+      output: g.output,
+      cacheWrite: g.cacheWrite,
+      total,
+      hitRate: calcHitRate(g.cached, g.uncachedInput),
+      models,
+      defaultModel,
+      needsDefaultModel: g.hasUnknownModel && !defaultModel,
+      hasCacheWrite: g.hasCacheWrite,
+      cost,
+      rateLimits: null,
+    });
+  }
+
+  return out.sort((a, b) => b.total - a.total);
+}
+
 /**
- * Compute live token usage, model breakdown, subagent details, Codex totals, and turn timeline for a conversation.
+ * Compute live token usage, estimated cost, model breakdown, subagent details,
+ * external CLI/MCP provider totals, and turn timeline for a conversation.
  */
-export function computeUsage(conv, store, appDataDirs, env = process.env, nowMs = Date.now()) {
+export function computeUsage(conv, store, appDataDirs, env = process.env, nowMs = Date.now(), pricingConfig = null) {
+  const cfg = pricingConfig || defaultPricingConfig();
   if (!conv || !ID_RE.test(conv)) {
     return { conversationId: conv || null, available: false };
   }
@@ -870,9 +1355,11 @@ export function computeUsage(conv, store, appDataDirs, env = process.env, nowMs 
   }
 
   const subagentAgg = { count: 0, input: 0, cache: 0, output: 0, hasData: false };
+  const subagentModelMap = new Map();
   const subagents = [];
   const allCodexCalls = [...rootState.codexCalls];
   const allCodexMisses = [...rootState.codexMisses];
+  const allExternalCalls = [...rootState.externalCalls];
   const modelMap = new Map();
   mergeModelMap(modelMap, rootState.byModel);
 
@@ -900,6 +1387,7 @@ export function computeUsage(conv, store, appDataDirs, env = process.env, nowMs 
       childState.firstPrompt ||
       childId.slice(0, 8);
     const childTotal = childState.main.input + childState.main.cache + childState.main.output;
+    const childCost = childState.main.hasData ? calcBucketCost(childState.byModel, cfg) : null;
     subagents.push({
       id: childId,
       label,
@@ -911,11 +1399,14 @@ export function computeUsage(conv, store, appDataDirs, env = process.env, nowMs 
       output: childState.main.hasData ? childState.main.output : null,
       total: childState.main.hasData ? childTotal : null,
       hitRate: childState.main.hasData ? calcHitRate(childState.main.cache, childState.main.input) : null,
+      cost: childCost,
     });
 
     mergeModelMap(modelMap, childState.byModel);
+    mergeModelMap(subagentModelMap, childState.byModel);
     allCodexCalls.push(...childState.codexCalls);
     allCodexMisses.push(...childState.codexMisses);
+    allExternalCalls.push(...childState.externalCalls);
 
     for (const nextId of childState.subagentIds) {
       enqueueChild(nextId, { kind: 'subagent', hint: childState.subagentHints.get(nextId)?.label || null });
@@ -930,6 +1421,7 @@ export function computeUsage(conv, store, appDataDirs, env = process.env, nowMs 
   if (allCodexMisses.length > 0) {
     allCodexCalls.push(...resolveCodexMisses(allCodexMisses, allCodexCalls, env));
   }
+  const enrichedCodexCalls = enrichCodexModelsFromRollouts(allCodexCalls, env);
 
   const hasAnyToken = rootState.main.hasData || subagentAgg.hasData;
   const totalInput = rootState.main.input + subagentAgg.input;
@@ -939,24 +1431,77 @@ export function computeUsage(conv, store, appDataDirs, env = process.env, nowMs 
   const subagentTotal = subagentAgg.input + subagentAgg.cache + subagentAgg.output;
 
   const codexBySession = new Map();
-  for (let i = 0; i < allCodexCalls.length; i += 1) {
-    const c = allCodexCalls[i];
+  for (let i = 0; i < enrichedCodexCalls.length; i += 1) {
+    const c = enrichedCodexCalls[i];
     const key = c.sessionId || `__anon_${i}`;
     const prev = codexBySession.get(key);
-    if (!prev || c.input >= prev.input) {
+    if (isBetterCodexSnapshot(c, prev)) {
       codexBySession.set(key, c);
     }
   }
   let codexTotalIn = 0;
   let codexCached = 0;
   let codexOutput = 0;
+  const codexByModel = new Map();
+  let codexHasUnknownModel = false;
+
   for (const c of codexBySession.values()) {
     codexTotalIn += c.input;
     codexCached += c.cached;
     codexOutput += c.output;
+    if (c.byModel && Object.keys(c.byModel).length > 0) {
+      for (const [rawName, mv] of Object.entries(c.byModel)) {
+        const mName = isSafeModelKey(rawName) ? rawName : '未知模型';
+        const uncached = Math.max(0, (mv.input || 0) - (mv.cached || 0));
+        if (mName === '未知模型') codexHasUnknownModel = true;
+        if (!codexByModel.has(mName)) codexByModel.set(mName, { input: 0, cache: 0, output: 0 });
+        const acc = codexByModel.get(mName);
+        acc.input += uncached;
+        acc.cache += mv.cached || 0;
+        acc.output += mv.output || 0;
+      }
+    } else if (c.input + c.output > 0) {
+      const rawName = c.model || '未知模型';
+      const mName = isSafeModelKey(rawName) ? rawName : '未知模型';
+      if (mName === '未知模型') codexHasUnknownModel = true;
+      const uncached = Math.max(0, c.input - c.cached);
+      if (!codexByModel.has(mName)) codexByModel.set(mName, { input: 0, cache: 0, output: 0 });
+      const acc = codexByModel.get(mName);
+      acc.input += uncached;
+      acc.cache += c.cached;
+      acc.output += c.output;
+    }
   }
   const codexUncached = Math.max(0, codexTotalIn - codexCached);
   const codexHitRate = codexTotalIn > 0 ? (codexCached / codexTotalIn) * 100 : null;
+  const codexDefaultModel = cfg?.providerDefaultModels?.codex || null;
+  const codexCost = calcBucketCost(codexByModel, cfg, { fallbackModel: codexDefaultModel });
+  const codexModels = buildModelsList(codexByModel, cfg);
+  const rateLimits = readLatestCodexRateLimits(env, { nowMs });
+
+  const codex = {
+    id: 'codex',
+    displayName: 'Codex',
+    kind: 'builtin',
+    calls: enrichedCodexCalls.length,
+    uncachedInput: codexUncached,
+    cached: codexCached,
+    output: codexOutput,
+    total: codexTotalIn + codexOutput,
+    hitRate: codexHitRate,
+    models: codexModels,
+    defaultModel: codexDefaultModel,
+    needsDefaultModel: enrichedCodexCalls.length > 0 && codexHasUnknownModel && !codexDefaultModel,
+    cost: codexCost,
+    rateLimits,
+  };
+
+  const mcpProviders = aggregateExternalMcpCalls(allExternalCalls, cfg);
+  const externalProviders = [];
+  if (codex.calls > 0 || typeof codex.rateLimits?.usedPercent === 'number') {
+    externalProviders.push(codex);
+  }
+  externalProviders.push(...mcpProviders);
 
   let turnNum = 0;
   let compactCount = 0;
@@ -990,10 +1535,12 @@ export function computeUsage(conv, store, appDataDirs, env = process.env, nowMs 
         output: item.hasData ? item.output : null,
         hitRate: item.hasData ? calcHitRate(item.cache, item.input) : null,
         models: [...item.models],
+        cost: item.hasData ? calcBucketCost(item.byModel, cfg) : null,
         contextPeak: item.contextPeak,
         contextEnd: item.contextEnd,
         active: false,
         isPeak: false,
+        isCostPeak: false,
         createdAt: item.createdAt,
       });
     }
@@ -1030,24 +1577,36 @@ export function computeUsage(conv, store, appDataDirs, env = process.env, nowMs 
     }
     peak.isPeak = true;
   }
+  const costTurns = dataTurns.filter((t) => typeof t.cost?.usd === 'number' && t.cost.usd > 0);
+  if (costTurns.length >= 2) {
+    let costPeak = costTurns[0];
+    for (const t of costTurns) {
+      if (t.cost.usd > costPeak.cost.usd) costPeak = t;
+    }
+    costPeak.isCostPeak = true;
+  }
 
   const turns = timeline.reverse();
-  const latestTurn = turns.find((t) => t.kind === 'turn');
-
-  const models = [...modelMap.entries()]
-    .filter(([model]) => model !== '未知模型')
-    .map(([model, m]) => ({
-      model,
-      input: m.input,
-      cache: m.cache,
-      output: m.output,
-      total: m.input + m.cache + m.output,
-      hitRate: calcHitRate(m.cache, m.input),
-    }))
-    .sort((a, b) => b.total - a.total);
+  const models = buildModelsList(modelMap, cfg);
+  const summaryCost = hasAnyToken ? calcBucketCost(modelMap, cfg) : calcBucketCost({}, cfg);
+  const subagentCost = subagentAgg.hasData ? calcBucketCost(subagentModelMap, cfg) : calcBucketCost({}, cfg);
 
   const activeModel = rootState.lastModel || models[0]?.model || null;
   const recommendedContextLimit = inferContextLimit(activeModel);
+
+  const unpricedSet = new Set();
+  for (const m of summaryCost.unpricedModels || []) {
+    if (m && m !== '未知模型') unpricedSet.add(m);
+  }
+  for (const ep of externalProviders) {
+    for (const m of ep.cost?.unpricedModels || []) {
+      if (m && m !== '未知模型') unpricedSet.add(m);
+    }
+  }
+  const unpricedModels = [...unpricedSet].sort();
+  const unboundProviders = externalProviders
+    .filter((ep) => ep.needsDefaultModel)
+    .map((ep) => ({ id: ep.id, displayName: ep.displayName }));
 
   const summary = {
     hasData: hasAnyToken,
@@ -1056,6 +1615,7 @@ export function computeUsage(conv, store, appDataDirs, env = process.env, nowMs 
     cache: hasAnyToken ? totalCache : null,
     output: hasAnyToken ? totalOutput : null,
     hitRate: hasAnyToken ? calcHitRate(totalCache, totalInput) : null,
+    cost: summaryCost,
     contextTokens: rootState.lastContextTokens,
     contextCompacted: rootState.compactedSinceLastPlanner,
     recommendedContextLimit,
@@ -1065,28 +1625,29 @@ export function computeUsage(conv, store, appDataDirs, env = process.env, nowMs 
     subagentCount: subagentAgg.count,
     subagentHasData: subagentAgg.hasData,
     subagentTotal: subagentAgg.hasData ? subagentTotal : (subagentAgg.count > 0 ? null : 0),
+    subagentCost,
     subagents,
     models,
   };
 
-  const rateLimits = readLatestCodexRateLimits(env, { nowMs });
-  const codex = {
-    calls: allCodexCalls.length,
-    uncachedInput: codexUncached,
-    cached: codexCached,
-    output: codexOutput,
-    total: codexTotalIn + codexOutput,
-    hitRate: codexHitRate,
-    rateLimits,
-  };
-
-  const etag = [
-    conv,
-    fileSigs.join(','),
-    rateLimits?.capturedAt ?? 'none',
-    rateLimits?.usedPercent ?? 'none',
-    latestTurn?.active ? 1 : 0,
-  ].join('|');
+  const etag = createHash('sha256')
+    .update(JSON.stringify({
+      conv,
+      fileSigs,
+      summary,
+      codex,
+      externalProviders,
+      turns,
+      unpricedModels,
+      unboundProviders,
+      pricing: {
+        currency: cfg.currency,
+        exchangeRate: cfg.exchangeRate,
+        revision: cfg.revision,
+      },
+    }))
+    .digest('hex')
+    .slice(0, 32);
 
   return {
     conversationId: conv,
@@ -1094,6 +1655,9 @@ export function computeUsage(conv, store, appDataDirs, env = process.env, nowMs 
     etag,
     summary,
     codex,
+    externalProviders,
+    unpricedModels,
+    unboundProviders,
     turns,
     updatedAt: new Date(nowMs).toISOString(),
   };

@@ -1,40 +1,55 @@
+import { createHash } from 'node:crypto';
 import {
   closeSync,
-  copyFileSync,
   existsSync,
   fstatSync,
+  fsyncSync,
   mkdirSync,
   openSync,
   readFileSync,
   renameSync,
   statSync,
   unlinkSync,
-  writeFileSync,
+  writeSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { calcBucketCost, calcModelCost, defaultPricingConfig, isOffPeakForModel, isSafeModelKey } from './pricing.mjs';
+import {
+  extractCodexRolloutModel,
+  parseCodexToolCall,
+  parseToolCallDescriptor,
+  sniffExternalMcpResult,
+  unwrapJsonString,
+} from './providers.mjs';
 import {
   ANCHOR_BYTES,
   calcHitRate,
+  createFullTranscriptResolver,
   extractCodexSessionId,
   extractJsonObject,
   extractPrompt,
   ID_RE,
+  isStepContentTruncated,
   locateTranscript,
   num,
+  parseCodexStepPayload,
   readExact,
   readLatestCodexRateLimits,
   readSwarmMembers,
   safeReaddir,
 } from './transcript.mjs';
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
 const MAX_SCAN_AGE_DAYS = 32;
 const DAILY_RETENTION_DAYS = 90;
 const HOURLY_RETENTION_HOURS = 48;
 const SAVE_DEBOUNCE_MS = 5_000;
+
+const isPlainObj = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+const isFiniteNonNeg = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0;
 
 /**
  * Format an epoch timestamp as local `YYYY-MM-DD`.
@@ -55,20 +70,35 @@ export function localHourKey(ms) {
   return `${localDateKey(ms)}T${String(d.getHours()).padStart(2, '0')}`;
 }
 
-/**
- * Resolve the persistent index file location for Token Meter.
- */
-export function getIndexFilePath(env = process.env) {
-  const dir =
+function resolveDataDir(env = process.env) {
+  return (
     env.ANTIGRAVITY_EXECUTABLE_DATA_DIR ||
     env.ANTIGRAVITY_PLUGIN_DATA ||
     env.PLUGIN_DATA ||
-    join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'token-meter');
-  return join(dir, 'usage-index.v1.json');
+    join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'token-meter')
+  );
+}
+
+/**
+ * Resolve the legacy v1 persistent index file location (preserved for rollback/compatibility).
+ */
+export function getIndexFilePath(env = process.env) {
+  return join(resolveDataDir(env), 'usage-index.v1.json');
+}
+
+/**
+ * Resolve the v2 persistent index file location (model-aware hourly buckets & MCP history).
+ */
+export function getIndexV2FilePath(env = process.env) {
+  return join(resolveDataDir(env), 'usage-index.v2.json');
 }
 
 function emptyIndex() {
-  return { schemaVersion: SCHEMA_VERSION, conversations: {}, codex: {} };
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    conversations: Object.create(null),
+    codex: Object.create(null),
+  };
 }
 
 function emptyConvEntry(filePath) {
@@ -77,6 +107,7 @@ function emptyConvEntry(filePath) {
     ino: 0,
     size: 0,
     offset: 0,
+    lineCount: 0,
     mtimeMs: 0,
     headHex: '',
     tailHex: '',
@@ -86,8 +117,12 @@ function emptyConvEntry(filePath) {
     membersMtimeMs: 0,
     subagentIds: [],
     swarmIds: [],
-    daily: {},
-    hourly: {},
+    pendingTools: [],
+    daily: Object.create(null),
+    hourly: Object.create(null),
+    mcpEvents: [],
+    codexEvents: [],
+    codexJobs: Object.create(null),
   };
 }
 
@@ -101,6 +136,7 @@ function emptyCodexEntry(filePath) {
     headHex: '',
     tailHex: '',
     sessionId: null,
+    currentModel: null,
     lastTs: 0,
     prevTotal: { input: 0, cached: 0, output: 0 },
     daily: {},
@@ -108,26 +144,222 @@ function emptyCodexEntry(filePath) {
   };
 }
 
-function addModelDay(convEntry, dateKey, model, inTok, cacheTok, outTok) {
-  if (!convEntry.daily[dateKey]) {
-    convEntry.daily[dateKey] = { turns: 0, models: {} };
-  }
-  const day = convEntry.daily[dateKey];
-  if (!day.models[model]) {
-    day.models[model] = { input: 0, cache: 0, output: 0 };
-  }
-  day.models[model].input += inTok;
-  day.models[model].cache += cacheTok;
-  day.models[model].output += outTok;
+function safeKey(raw) {
+  if (typeof raw !== 'string') return '未知模型';
+  const t = raw.trim();
+  if (!t || !isSafeModelKey(t)) return '未知模型';
+  return t;
 }
 
-function addHourBucket(hourlyMap, hourKey, inTok, cacheTok, outTok) {
-  if (!hourlyMap[hourKey]) {
-    hourlyMap[hourKey] = { input: 0, cache: 0, output: 0 };
+function addOffPeak(bucket, inTok, cacheTok, outTok) {
+  if (!bucket.offPeak) {
+    bucket.offPeak = { input: 0, cache: 0, output: 0 };
   }
-  hourlyMap[hourKey].input += inTok;
-  hourlyMap[hourKey].cache += cacheTok;
-  hourlyMap[hourKey].output += outTok;
+  bucket.offPeak.input += inTok ?? 0;
+  bucket.offPeak.cache += cacheTok ?? 0;
+  bucket.offPeak.output += outTok ?? 0;
+}
+
+function validateModelBuckets(modelsObj, cachedField = 'cache', includeCacheWrite = false) {
+  if (!isPlainObj(modelsObj)) return null;
+  const out = Object.create(null);
+  for (const [k, mv] of Object.entries(modelsObj)) {
+    if (!isPlainObj(mv)) return null;
+    if (!isFiniteNonNeg(mv.input) || !isFiniteNonNeg(mv[cachedField]) || !isFiniteNonNeg(mv.output)) {
+      return null;
+    }
+    const key = safeKey(k);
+    const prev = out[key] || { input: 0, [cachedField]: 0, output: 0, ...(includeCacheWrite ? { cacheWrite: 0 } : {}) };
+    prev.input += mv.input;
+    prev[cachedField] += mv[cachedField];
+    prev.output += mv.output;
+    if (includeCacheWrite && isFiniteNonNeg(mv.cacheWrite)) {
+      prev.cacheWrite += mv.cacheWrite;
+    }
+    if (mv.offPeak !== undefined) {
+      if (!isPlainObj(mv.offPeak)) return null;
+      const opCached = mv.offPeak[cachedField] ?? mv.offPeak.cache;
+      if (!isFiniteNonNeg(mv.offPeak.input) || !isFiniteNonNeg(opCached) || !isFiniteNonNeg(mv.offPeak.output)) {
+        return null;
+      }
+      addOffPeak(prev, mv.offPeak.input, opCached, mv.offPeak.output);
+    }
+    out[key] = prev;
+  }
+  return out;
+}
+
+function validateMcpEvent(ev) {
+  if (!isPlainObj(ev)) return false;
+  if (!isSafeModelKey(ev.providerId) || typeof ev.dateKey !== 'string') return false;
+  if (!isFiniteNonNeg(ev.ts) || !isFiniteNonNeg(ev.uncachedInput) || !isFiniteNonNeg(ev.cached) || !isFiniteNonNeg(ev.output)) {
+    return false;
+  }
+  if (ev.cacheWrite !== undefined && !isFiniteNonNeg(ev.cacheWrite)) return false;
+  return true;
+}
+
+function validateCodexEvent(ev) {
+  if (!isPlainObj(ev)) return false;
+  if (typeof ev.dateKey !== 'string') return false;
+  if (!isFiniteNonNeg(ev.ts) || !isFiniteNonNeg(ev.input) || !isFiniteNonNeg(ev.cached) || !isFiniteNonNeg(ev.output)) {
+    return false;
+  }
+  return true;
+}
+
+function validateConvEntry(entry) {
+  if (!isPlainObj(entry) || typeof entry.filePath !== 'string') return false;
+  if (!isFiniteNonNeg(entry.offset) || !isFiniteNonNeg(entry.size) || !isFiniteNonNeg(entry.mtimeMs)) return false;
+  if (!isPlainObj(entry.daily) || !isPlainObj(entry.hourly)) return false;
+
+  for (const day of Object.values(entry.daily)) {
+    if (!isPlainObj(day) || !isFiniteNonNeg(day.turns ?? 0)) return false;
+    if (!isPlainObj(day.models)) return false;
+    const validModels = validateModelBuckets(day.models, 'cache', false);
+    if (!validModels) return false;
+    day.models = validModels;
+  }
+
+  for (const hour of Object.values(entry.hourly)) {
+    if (!isPlainObj(hour)) return false;
+    if (hour.models !== undefined) {
+      if (!isPlainObj(hour.models)) return false;
+      const validModels = validateModelBuckets(hour.models, 'cache', false);
+      if (!validModels) return false;
+      hour.models = validModels;
+    } else if (!isFiniteNonNeg(hour.input) || !isFiniteNonNeg(hour.cache) || !isFiniteNonNeg(hour.output)) {
+      return false;
+    }
+  }
+
+  if (!Array.isArray(entry.mcpEvents)) return false;
+  for (const ev of entry.mcpEvents) {
+    if (!validateMcpEvent(ev)) return false;
+  }
+
+  if (!Array.isArray(entry.codexEvents)) return false;
+  for (const ev of entry.codexEvents) {
+    if (!validateCodexEvent(ev)) return false;
+  }
+
+  entry.lineCount = isFiniteNonNeg(entry.lineCount) ? entry.lineCount : 0;
+  if (!isPlainObj(entry.codexJobs)) entry.codexJobs = Object.create(null);
+  if (!Array.isArray(entry.pendingTools)) entry.pendingTools = [];
+  if (!Array.isArray(entry.subagentIds)) entry.subagentIds = [];
+  if (!Array.isArray(entry.swarmIds)) entry.swarmIds = [];
+  return true;
+}
+
+function validateCodexEntry(entry) {
+  if (!isPlainObj(entry) || typeof entry.filePath !== 'string') return false;
+  if (!isFiniteNonNeg(entry.offset) || !isFiniteNonNeg(entry.size) || !isFiniteNonNeg(entry.mtimeMs)) return false;
+  if (!isPlainObj(entry.daily) || !isPlainObj(entry.hourly)) return false;
+  if (!isPlainObj(entry.prevTotal) || !isFiniteNonNeg(entry.prevTotal.input) || !isFiniteNonNeg(entry.prevTotal.cached) || !isFiniteNonNeg(entry.prevTotal.output)) {
+    return false;
+  }
+
+  for (const bucketMap of [entry.daily, entry.hourly]) {
+    for (const d of Object.values(bucketMap)) {
+      if (!isPlainObj(d)) return false;
+      if (d.models !== undefined) {
+        const validModels = validateModelBuckets(d.models, 'cached', false);
+        if (!validModels) return false;
+        d.models = validModels;
+      } else if (!isFiniteNonNeg(d.input) || !isFiniteNonNeg(d.cached) || !isFiniteNonNeg(d.output)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function addModelDay(convEntry, dateKey, model, inTok, cacheTok, outTok, stepMs = 0) {
+  if (!Object.prototype.hasOwnProperty.call(convEntry.daily, dateKey)) {
+    convEntry.daily[dateKey] = { turns: 0, models: Object.create(null) };
+  }
+  const day = convEntry.daily[dateKey];
+  if (!day.models) day.models = Object.create(null);
+  const mKey = safeKey(model);
+  if (!Object.prototype.hasOwnProperty.call(day.models, mKey)) {
+    day.models[mKey] = { input: 0, cache: 0, output: 0 };
+  }
+  day.models[mKey].input += inTok;
+  day.models[mKey].cache += cacheTok;
+  day.models[mKey].output += outTok;
+  if (isOffPeakForModel(mKey, stepMs)) {
+    addOffPeak(day.models[mKey], inTok, cacheTok, outTok);
+  }
+}
+
+function addHourModelBucket(hourlyMap, hourKey, model, inTok, cacheTok, outTok, stepMs = 0) {
+  if (!Object.prototype.hasOwnProperty.call(hourlyMap, hourKey)) {
+    hourlyMap[hourKey] = { models: Object.create(null) };
+  }
+  const bucket = hourlyMap[hourKey];
+  if (!bucket.models) bucket.models = Object.create(null);
+  const mKey = safeKey(model);
+  if (!Object.prototype.hasOwnProperty.call(bucket.models, mKey)) {
+    bucket.models[mKey] = { input: 0, cache: 0, output: 0 };
+  }
+  bucket.models[mKey].input += inTok;
+  bucket.models[mKey].cache += cacheTok;
+  bucket.models[mKey].output += outTok;
+  if (isOffPeakForModel(mKey, stepMs)) {
+    addOffPeak(bucket.models[mKey], inTok, cacheTok, outTok);
+  }
+}
+
+function addCodexModelDay(dailyMap, dateKey, model, dIn, dCached, dOut) {
+  if (!Object.prototype.hasOwnProperty.call(dailyMap, dateKey)) {
+    dailyMap[dateKey] = { models: Object.create(null) };
+  }
+  const day = dailyMap[dateKey];
+  if (!day.models) day.models = Object.create(null);
+  const mKey = safeKey(model);
+  if (!Object.prototype.hasOwnProperty.call(day.models, mKey)) {
+    day.models[mKey] = { input: 0, cached: 0, output: 0 };
+  }
+  day.models[mKey].input += dIn;
+  day.models[mKey].cached += dCached;
+  day.models[mKey].output += dOut;
+}
+
+function popPendingTool(pendingTools, step) {
+  if (!Array.isArray(pendingTools) || pendingTools.length === 0) return null;
+  const stepCallId = unwrapJsonString(step?.tool_call_id || step?.call_id || '');
+  if (stepCallId) {
+    const idx = pendingTools.findIndex((t) => {
+      const tid = unwrapJsonString(t?.id || t?.call_id || t?.tool_call_id || '');
+      return tid && tid === stepCallId;
+    });
+    return idx >= 0 ? pendingTools.splice(idx, 1)[0] : null;
+  }
+  if (step?.status === 'CANCELED' && pendingTools.length > 1) {
+    return null;
+  }
+  return pendingTools.shift();
+}
+
+function recordMcpEvent(entry, dateKey, stepMs, ext) {
+  if (!isSafeModelKey(ext.providerId)) return;
+  if (!Array.isArray(entry.mcpEvents)) entry.mcpEvents = [];
+  entry.mcpEvents.push({
+    ts: Number.isFinite(stepMs) ? stepMs : 0,
+    seq: entry.mcpEvents.length,
+    dateKey,
+    providerId: ext.providerId,
+    displayName: ext.displayName,
+    model: safeKey(ext.model),
+    sessionId: typeof ext.sessionId === 'string' && ext.sessionId ? ext.sessionId : null,
+    respKey: ext.respKey || null,
+    callKey: ext.callKey || null,
+    isCumulative: Boolean(ext.isCumulative),
+    uncachedInput: ext.uncachedInput,
+    cached: ext.cached,
+    output: ext.output,
+    cacheWrite: ext.cacheWrite || 0,
+  });
 }
 
 function readIncrementalLines(filePath, entry, onReset, onLine) {
@@ -167,7 +399,10 @@ function readIncrementalLines(filePath, entry, onReset, onLine) {
 
     if (!canResume) {
       onReset(entry, filePath, ino);
+      entry.lineCount = 0;
       changed = true;
+    } else if (!isFiniteNonNeg(entry.lineCount)) {
+      entry.lineCount = 0;
     }
 
     const toRead = st.size - entry.offset;
@@ -180,17 +415,19 @@ function readIncrementalLines(filePath, entry, onReset, onLine) {
           const line = chunk.subarray(start, nl).toString('utf-8').trim();
           if (line) {
             try {
-              onLine(JSON.parse(line), st.mtimeMs);
+              onLine(JSON.parse(line), st.mtimeMs, entry.lineCount);
             } catch {
               // Skip malformed JSON line.
             }
+            entry.lineCount += 1;
           }
           start = nl + 1;
         } else {
           const tailStr = chunk.subarray(start).toString('utf-8').trim();
           if (tailStr) {
             try {
-              onLine(JSON.parse(tailStr), st.mtimeMs);
+              onLine(JSON.parse(tailStr), st.mtimeMs, entry.lineCount);
+              entry.lineCount += 1;
               start = chunk.length;
             } catch {
               // Partial write at EOF; retry on next sync.
@@ -233,39 +470,72 @@ function readIncrementalLines(filePath, entry, onReset, onLine) {
   }
 }
 
-function listRecentCodexFiles(sessionsDir, nowMs) {
+function listRecentCodexFiles(sessionsDir, nowMs, existingCodex = {}) {
   if (!existsSync(sessionsDir)) return [];
-  const dayDirs = new Set();
-  const startMs = nowMs - MAX_SCAN_AGE_DAYS * DAY_MS;
+  const cutoffMs = nowMs - MAX_SCAN_AGE_DAYS * DAY_MS;
+  const recentDayDirs = new Set();
   const endMs = nowMs + DAY_MS;
-  for (let t = startMs; t <= endMs; t += DAY_MS / 2) {
+  for (let t = cutoffMs; t <= endMs; t += DAY_MS / 2) {
     const d = new Date(t);
-    const lKey = `${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}`;
-    const uKey = `${d.getUTCFullYear()}/${String(d.getUTCMonth() + 1).padStart(2, '0')}/${String(d.getUTCDate()).padStart(2, '0')}`;
-    dayDirs.add(lKey);
-    dayDirs.add(uKey);
+    recentDayDirs.add(`${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}`);
+    recentDayDirs.add(`${d.getUTCFullYear()}/${String(d.getUTCMonth() + 1).padStart(2, '0')}/${String(d.getUTCDate()).padStart(2, '0')}`);
   }
 
-  const files = [];
-  for (const key of dayDirs) {
+  const fileSet = new Set();
+  for (const key of recentDayDirs) {
     const dir = join(sessionsDir, ...key.split('/'));
     for (const name of safeReaddir(dir)) {
       if (name.startsWith('rollout-') && name.endsWith('.jsonl')) {
-        files.push(join(dir, name));
+        fileSet.add(join(dir, name));
       }
     }
   }
-  return files;
+
+  // Also keep already-indexed files and check older day directories whose directory mtime is recent
+  for (const fp of Object.keys(existingCodex || {})) {
+    if (existsSync(fp)) fileSet.add(fp);
+  }
+  for (const y of safeReaddir(sessionsDir, /^\d{4}$/)) {
+    for (const m of safeReaddir(join(sessionsDir, y), /^\d{2}$/)) {
+      for (const day of safeReaddir(join(sessionsDir, y, m), /^\d{2}$/)) {
+        const key = `${y}/${m}/${day}`;
+        if (recentDayDirs.has(key)) continue;
+        const dir = join(sessionsDir, y, m, day);
+        try {
+          if (statSync(dir).mtimeMs < cutoffMs) {
+            // Even if dir mtime didn't change on file content append, check files inside only if dir exists?
+            // Note: on Windows/POSIX appending to an existing file updates file mtime, not always dir mtime.
+            // Scanning rollout file stats in existing years/months is small; check file mtime when outside recentDayDirs.
+          }
+        } catch {
+          continue;
+        }
+        for (const name of safeReaddir(dir)) {
+          if (!name.startsWith('rollout-') || !name.endsWith('.jsonl')) continue;
+          const fp = join(dir, name);
+          if (fileSet.has(fp)) continue;
+          try {
+            if (statSync(fp).mtimeMs >= cutoffMs) fileSet.add(fp);
+          } catch {
+            // ignore unreadable file
+          }
+        }
+      }
+    }
+  }
+
+  return [...fileSet];
 }
 
 /**
- * Persistent incremental index for cross-conversation and Codex historical usage.
+ * Persistent incremental index for cross-conversation, external MCP, and Codex historical usage.
  */
 export class HistoryIndex {
   constructor(indexPath = null) {
-    this.indexPath = indexPath || getIndexFilePath();
+    this.indexPath = indexPath || getIndexV2FilePath();
     this.dirty = false;
     this.lastSavedAt = 0;
+    this._writeSeq = 0;
     this.data = this._load();
   }
 
@@ -274,18 +544,26 @@ export class HistoryIndex {
       if (!existsSync(this.indexPath)) return emptyIndex();
       const parsed = JSON.parse(readFileSync(this.indexPath, 'utf-8'));
       if (
-        !parsed ||
+        !isPlainObj(parsed) ||
         parsed.schemaVersion !== SCHEMA_VERSION ||
-        typeof parsed.conversations !== 'object' ||
-        typeof parsed.codex !== 'object'
+        !isPlainObj(parsed.conversations) ||
+        !isPlainObj(parsed.codex)
       ) {
         return emptyIndex();
       }
-      return {
-        schemaVersion: SCHEMA_VERSION,
-        conversations: parsed.conversations || {},
-        codex: parsed.codex || {},
-      };
+
+      const out = emptyIndex();
+      for (const [cid, entry] of Object.entries(parsed.conversations)) {
+        if (ID_RE.test(cid) && validateConvEntry(entry)) {
+          out.conversations[cid] = entry;
+        }
+      }
+      for (const [fp, entry] of Object.entries(parsed.codex)) {
+        if (validateCodexEntry(entry)) {
+          out.codex[fp] = entry;
+        }
+      }
+      return out;
     } catch {
       return emptyIndex();
     }
@@ -307,6 +585,12 @@ export class HistoryIndex {
             if (k < minHourKey) delete entry.hourly[k];
           }
         }
+        if (Array.isArray(entry.mcpEvents)) {
+          entry.mcpEvents = entry.mcpEvents.filter((ev) => ev && ev.dateKey >= minDateKey);
+        }
+        if (Array.isArray(entry.codexEvents)) {
+          entry.codexEvents = entry.codexEvents.filter((ev) => ev && ev.dateKey >= minDateKey);
+        }
       }
     }
   }
@@ -316,21 +600,39 @@ export class HistoryIndex {
     if (!force && nowMs - this.lastSavedAt < SAVE_DEBOUNCE_MS) return false;
 
     this._prune(nowMs);
-    const tmpPath = `${this.indexPath}.${process.pid}.tmp`;
+    this._writeSeq += 1;
+    const tmpPath = `${this.indexPath}.${process.pid}.${this._writeSeq}.tmp`;
+    let fd;
     try {
       mkdirSync(dirname(this.indexPath), { recursive: true });
-      writeFileSync(tmpPath, JSON.stringify(this.data), 'utf-8');
-      try {
-        renameSync(tmpPath, this.indexPath);
-      } catch {
-        copyFileSync(tmpPath, this.indexPath);
+      const buf = Buffer.from(JSON.stringify(this.data), 'utf-8');
+      fd = openSync(tmpPath, 'w');
+      let written = 0;
+      while (written < buf.length) {
+        written += writeSync(fd, buf, written, buf.length - written);
       }
+      try {
+        fsyncSync(fd);
+      } catch {
+        // ignore fsync unsupported
+      }
+      closeSync(fd);
+      fd = undefined;
+      renameSync(tmpPath, this.indexPath);
       this.dirty = false;
       this.lastSavedAt = nowMs;
       return true;
     } catch {
+      // Preserve previous intact index and keep dirty=true so next save retries atomically.
       return false;
     } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
       try {
         if (existsSync(tmpPath)) unlinkSync(tmpPath);
       } catch {
@@ -367,13 +669,14 @@ export class HistoryIndex {
           this.dirty = true;
         }
 
+        const resolveFullStep = createFullTranscriptResolver(loc.transcriptPath);
         const res = readIncrementalLines(
           loc.transcriptPath,
           entry,
           (e, fp, ino) => {
             Object.assign(e, emptyConvEntry(fp), { ino });
           },
-          (step, fileMtime) => {
+          (step, fileMtime, lineIndex) => {
             if (!step || typeof step !== 'object') return;
             const rawTs = Date.parse(step.created_at || '');
             const stepMs = Number.isFinite(rawTs) ? rawTs : (entry.lastTs || fileMtime);
@@ -392,17 +695,105 @@ export class HistoryIndex {
               }
               if (!entry.daily[dKey]) entry.daily[dKey] = { turns: 0, models: {} };
               entry.daily[dKey].turns += 1;
+              entry.pendingTools = [];
               return;
             }
 
-            if (step.type === 'GENERIC' && typeof step.content === 'string') {
+            if (step.type === 'PLANNER_RESPONSE') {
+              entry.pendingTools = Array.isArray(step.tool_calls) ? step.tool_calls.slice() : [];
+            } else if (step.type === 'CHECKPOINT' || step.type === 'ERROR_MESSAGE' || (step.type !== 'GENERIC' && step.status === 'CANCELED')) {
+              entry.pendingTools = [];
+            }
+
+            if (step.type === 'GENERIC') {
+              const tool = popPendingTool(entry.pendingTools, step);
+              if (step.status === 'CANCELED' || step.status === 'ERROR') {
+                return;
+              }
+              const content = typeof step.content === 'string' ? step.content : '';
               const marker = 'Created the following subagent:';
-              const idx = step.content.indexOf(marker);
-              if (idx >= 0) {
-                const obj = extractJsonObject(step.content, idx + marker.length);
+              const idx = content.indexOf(marker);
+              const toolName = unwrapJsonString(tool?.name);
+              if (toolName === 'invoke_subagent' || idx >= 0) {
+                const obj = extractJsonObject(content, idx >= 0 ? idx + marker.length : 0);
                 const cid = obj?.conversationId;
                 if (typeof cid === 'string' && ID_RE.test(cid) && cid !== convId && !entry.subagentIds.includes(cid)) {
                   entry.subagentIds.push(cid);
+                }
+              } else {
+                const codexCall = parseCodexToolCall(tool);
+                if (codexCall) {
+                  const { obj } = parseCodexStepPayload(step, lineIndex, resolveFullStep);
+                  const args = codexCall.args || {};
+                  const jobId =
+                    (typeof obj?.job_id === 'string' && obj.job_id.trim()) ||
+                    unwrapJsonString(args.job_id) ||
+                    null;
+                  if (!isPlainObj(entry.codexJobs)) entry.codexJobs = Object.create(null);
+                  const jobMeta = jobId && isSafeModelKey(jobId) ? entry.codexJobs[jobId] || null : null;
+                  const argModel = unwrapJsonString(args.model) || jobMeta?.model || null;
+                  const respModel =
+                    (typeof obj?.model === 'string' && obj.model.trim()) ||
+                    (typeof obj?.response?.model === 'string' && obj.response.model.trim()) ||
+                    argModel ||
+                    null;
+                  const respSid = typeof obj?.session_id === 'string' && obj.session_id.trim()
+                    ? obj.session_id.trim()
+                    : null;
+                  const rawArgSid = unwrapJsonString(args.session_id);
+                  const sessionId =
+                    respSid ||
+                    jobMeta?.sessionId ||
+                    (rawArgSid && ID_RE.test(rawArgSid) ? rawArgSid : null);
+
+                  if (obj?.status === 'running' && jobId && isSafeModelKey(jobId)) {
+                    const keys = Object.keys(entry.codexJobs);
+                    if (keys.length >= 128 && !Object.prototype.hasOwnProperty.call(entry.codexJobs, jobId)) {
+                      delete entry.codexJobs[keys[0]];
+                    }
+                    entry.codexJobs[jobId] = {
+                      tool: jobMeta?.tool || codexCall.tool,
+                      model: respModel,
+                      sessionId,
+                    };
+                  }
+
+                  const u = obj?.usage;
+                  if (u && typeof u === 'object') {
+                    const ci = num(u.input_tokens);
+                    const cc = num(u.cached_input_tokens);
+                    const co = num(u.output_tokens);
+                    if ((ci !== null || cc !== null || co !== null) && ((ci ?? 0) + (cc ?? 0) + (co ?? 0) > 0)) {
+                      const stepCallId =
+                        unwrapJsonString(step.tool_call_id || step.call_id) ||
+                        unwrapJsonString(tool?.id || tool?.call_id || tool?.tool_call_id) ||
+                        null;
+                      if (!Array.isArray(entry.codexEvents)) entry.codexEvents = [];
+                      entry.codexEvents.push({
+                        ts: Number.isFinite(stepMs) ? stepMs : 0,
+                        seq: entry.codexEvents.length,
+                        dateKey: dKey,
+                        sessionId,
+                        callKey: stepCallId ? `call:${stepCallId}` : null,
+                        model: safeKey(respModel),
+                        input: ci ?? 0,
+                        cached: cc ?? 0,
+                        output: co ?? 0,
+                      });
+                    }
+                  }
+                } else {
+                  let ext = sniffExternalMcpResult(tool, step);
+                  if (!ext && isStepContentTruncated(step)) {
+                    const desc = parseToolCallDescriptor(tool);
+                    if (desc?.isMcp) {
+                      const fullStep = resolveFullStep(step, lineIndex);
+                      if (fullStep) ext = sniffExternalMcpResult(tool, fullStep, desc);
+                    }
+                  }
+                  if (ext) {
+                    recordMcpEvent(entry, dKey, stepMs, ext);
+                  }
                 }
               }
             }
@@ -411,9 +802,9 @@ export class HistoryIndex {
             const cacheTok = num(step.cache_read_tokens);
             const outTok = num(step.output_tokens);
             if (inTok !== null || cacheTok !== null || outTok !== null) {
-              const model = typeof step.model === 'string' && step.model.trim() ? step.model.trim() : '未知模型';
-              addModelDay(entry, dKey, model, inTok ?? 0, cacheTok ?? 0, outTok ?? 0);
-              if (hKey) addHourBucket(entry.hourly, hKey, inTok ?? 0, cacheTok ?? 0, outTok ?? 0);
+              const model = safeKey(step.model);
+              addModelDay(entry, dKey, model, inTok ?? 0, cacheTok ?? 0, outTok ?? 0, stepMs);
+              if (hKey) addHourModelBucket(entry.hourly, hKey, model, inTok ?? 0, cacheTok ?? 0, outTok ?? 0, stepMs);
             }
           },
         );
@@ -451,7 +842,7 @@ export class HistoryIndex {
 
     const codexHome = env.CODEX_HOME || join(homedir(), '.codex');
     const sessionsDir = join(codexHome, 'sessions');
-    const codexFiles = listRecentCodexFiles(sessionsDir, nowMs);
+    const codexFiles = listRecentCodexFiles(sessionsDir, nowMs, this.data.codex);
     const seenCodex = new Set(codexFiles);
 
     for (const fp of codexFiles) {
@@ -473,6 +864,9 @@ export class HistoryIndex {
           const rawTs = Date.parse(step.payload?.timestamp || step.timestamp || '');
           const stepMs = Number.isFinite(rawTs) ? rawTs : (entry.lastTs || fileMtime);
           if (Number.isFinite(stepMs) && stepMs > entry.lastTs) entry.lastTs = stepMs;
+
+          const foundModel = extractCodexRolloutModel(step);
+          if (foundModel) entry.currentModel = foundModel;
 
           if (step.type === 'session_meta' && step.payload) {
             const sid = extractCodexSessionId(step.payload);
@@ -505,17 +899,11 @@ export class HistoryIndex {
 
             if (dIn > 0 || dCached > 0 || dOut > 0) {
               const dKey = localDateKey(stepMs);
-              if (!entry.daily[dKey]) entry.daily[dKey] = { input: 0, cached: 0, output: 0 };
-              entry.daily[dKey].input += dIn;
-              entry.daily[dKey].cached += dCached;
-              entry.daily[dKey].output += dOut;
+              addCodexModelDay(entry.daily, dKey, entry.currentModel, dIn, dCached, dOut);
 
               if (stepMs >= minHourMs) {
                 const hKey = localHourKey(stepMs);
-                if (!entry.hourly[hKey]) entry.hourly[hKey] = { input: 0, cached: 0, output: 0 };
-                entry.hourly[hKey].input += dIn;
-                entry.hourly[hKey].cached += dCached;
-                entry.hourly[hKey].output += dOut;
+                addCodexModelDay(entry.hourly, hKey, entry.currentModel, dIn, dCached, dOut);
               }
             }
           }
@@ -574,10 +962,50 @@ function buildParentResolver(conversations) {
   };
 }
 
+function addToModelAcc(map, model, inTok, cacheTok, outTok, cacheWriteTok = 0, offPeak = null) {
+  const key = safeKey(model);
+  if (!map.has(key)) map.set(key, { input: 0, cache: 0, output: 0, cacheWrite: 0 });
+  const acc = map.get(key);
+  acc.input += inTok;
+  acc.cache += cacheTok;
+  acc.output += outTok;
+  acc.cacheWrite += cacheWriteTok;
+  if (offPeak) {
+    addOffPeak(acc, offPeak.input, offPeak.cache, offPeak.output);
+  }
+}
+
+function codexEntryHasKnownModel(entry) {
+  if (!entry) return false;
+  if (entry.currentModel && entry.currentModel !== '未知模型') return true;
+  for (const d of Object.values(entry.daily || {})) {
+    if (d?.models && Object.keys(d.models).some((k) => k && k !== '未知模型')) return true;
+  }
+  return false;
+}
+
+function isBetterCodexEntry(cand, prev) {
+  if (!prev) return true;
+  const cTotal = (cand.prevTotal?.input || 0) + (cand.prevTotal?.output || 0);
+  const pTotal = (prev.prevTotal?.input || 0) + (prev.prevTotal?.output || 0);
+  if (cTotal !== pTotal) return cTotal > pTotal;
+  if ((cand.prevTotal?.output || 0) !== (prev.prevTotal?.output || 0)) {
+    return (cand.prevTotal?.output || 0) > (prev.prevTotal?.output || 0);
+  }
+  if ((cand.prevTotal?.cached || 0) !== (prev.prevTotal?.cached || 0)) {
+    return (cand.prevTotal?.cached || 0) > (prev.prevTotal?.cached || 0);
+  }
+  const cRich = codexEntryHasKnownModel(cand) ? 1 : 0;
+  const pRich = codexEntryHasKnownModel(prev) ? 1 : 0;
+  if (cRich !== pRich) return cRich > pRich;
+  return (cand.lastTs || 0) > (prev.lastTs || 0);
+}
+
 /**
- * Aggregate historical Antigravity & Codex token usage for `1d`, `7d`, or `30d`.
+ * Aggregate historical Antigravity, external MCP & Codex token usage and estimated costs for `1d`, `7d`, or `30d`.
  */
-export function computeHistory(rangeInput, historyIndex, appDataDirs, env = process.env, nowMs = Date.now()) {
+export function computeHistory(rangeInput, historyIndex, appDataDirs, env = process.env, nowMs = Date.now(), pricingConfig = null) {
+  const cfg = pricingConfig || defaultPricingConfig();
   const range = rangeInput === '1d' || rangeInput === '30d' ? rangeInput : '7d';
   historyIndex.sync(appDataDirs, env, nowMs);
 
@@ -611,6 +1039,7 @@ export function computeHistory(rangeInput, historyIndex, appDataDirs, env = proc
         total: 0,
         hitRate: null,
         conversations: 0,
+        _models: new Map(),
       };
       series.push(slot);
       seriesMap.set(key, slot);
@@ -628,6 +1057,7 @@ export function computeHistory(rangeInput, historyIndex, appDataDirs, env = proc
         hitRate: null,
         conversations: 0,
         _convIds: new Set(),
+        _models: new Map(),
       };
       series.push(slot);
       seriesMap.set(dKey, slot);
@@ -650,13 +1080,15 @@ export function computeHistory(rangeInput, historyIndex, appDataDirs, env = proc
     let convOut = 0;
     let convTurns = 0;
     const convModels = new Map();
+    const convModelUsage = new Map();
 
     for (const dKey of dateKeys) {
       const day = entry.daily?.[dKey];
       if (!day) continue;
       convTurns += day.turns || 0;
       let dayHasTok = false;
-      for (const [model, m] of Object.entries(day.models || {})) {
+      for (const [rawModel, m] of Object.entries(day.models || {})) {
+        const model = safeKey(rawModel);
         const mi = m.input || 0;
         const mc = m.cache || 0;
         const mo = m.output || 0;
@@ -668,11 +1100,8 @@ export function computeHistory(rangeInput, historyIndex, appDataDirs, env = proc
         convOut += mo;
 
         convModels.set(model, (convModels.get(model) || 0) + mt);
-        if (!modelAgg.has(model)) modelAgg.set(model, { input: 0, cache: 0, output: 0 });
-        const acc = modelAgg.get(model);
-        acc.input += mi;
-        acc.cache += mc;
-        acc.output += mo;
+        addToModelAcc(convModelUsage, model, mi, mc, mo, 0, m.offPeak);
+        addToModelAcc(modelAgg, model, mi, mc, mo, 0, m.offPeak);
 
         if (range !== '1d') {
           const slot = seriesMap.get(dKey);
@@ -680,6 +1109,7 @@ export function computeHistory(rangeInput, historyIndex, appDataDirs, env = proc
             slot.input += mi;
             slot.cache += mc;
             slot.output += mo;
+            addToModelAcc(slot._models, model, mi, mc, mo, 0, m.offPeak);
           }
         }
       }
@@ -694,10 +1124,29 @@ export function computeHistory(rangeInput, historyIndex, appDataDirs, env = proc
         const hb = entry.hourly?.[hKey];
         if (!hb) continue;
         const slot = seriesMap.get(hKey);
-        if (slot) {
-          slot.input += hb.input || 0;
-          slot.cache += hb.cache || 0;
-          slot.output += hb.output || 0;
+        if (!slot) continue;
+        if (hb.models && typeof hb.models === 'object') {
+          for (const [rawModel, m] of Object.entries(hb.models)) {
+            const model = safeKey(rawModel);
+            const mi = m.input || 0;
+            const mc = m.cache || 0;
+            const mo = m.output || 0;
+            if (mi + mc + mo <= 0) continue;
+            slot.input += mi;
+            slot.cache += mc;
+            slot.output += mo;
+            addToModelAcc(slot._models, model, mi, mc, mo, 0, m.offPeak);
+          }
+        } else {
+          const mi = hb.input || 0;
+          const mc = hb.cache || 0;
+          const mo = hb.output || 0;
+          if (mi + mc + mo > 0) {
+            slot.input += mi;
+            slot.cache += mc;
+            slot.output += mo;
+            addToModelAcc(slot._models, '未知模型', mi, mc, mo);
+          }
         }
       }
     }
@@ -714,6 +1163,7 @@ export function computeHistory(rangeInput, historyIndex, appDataDirs, env = proc
         output: convOut,
         turns: convTurns,
         models: convModels,
+        modelUsage: convModelUsage,
         title: entry.title || '',
         lastTs: entry.lastTs || 0,
       });
@@ -723,6 +1173,8 @@ export function computeHistory(rangeInput, historyIndex, appDataDirs, env = proc
   for (const slot of series) {
     slot.total = slot.input + slot.cache + slot.output;
     slot.hitRate = slot.total > 0 ? calcHitRate(slot.cache, slot.input) : null;
+    slot.cost = calcBucketCost(slot._models, cfg);
+    delete slot._models;
     if (slot._convIds) {
       slot.conversations = slot._convIds.size;
       delete slot._convIds;
@@ -731,6 +1183,7 @@ export function computeHistory(rangeInput, historyIndex, appDataDirs, env = proc
 
   const totalTokens = totalInput + totalCache + totalOutput;
   const hasData = totalTokens > 0;
+  const summaryCost = hasData ? calcBucketCost(modelAgg, cfg) : calcBucketCost({}, cfg);
 
   const knownModelEntries = [...modelAgg.entries()].filter(([m]) => m !== '未知模型');
   const effectiveModelEntries = knownModelEntries.length > 0 ? knownModelEntries : [...modelAgg.entries()];
@@ -749,6 +1202,7 @@ export function computeHistory(rangeInput, historyIndex, appDataDirs, env = proc
         total,
         share: (total / modelDenominator) * 100,
         hitRate: calcHitRate(m.cache, m.input),
+        cost: calcModelCost(model, m, cfg),
       };
     })
     .filter((m) => m.total > 0)
@@ -766,6 +1220,7 @@ export function computeHistory(rangeInput, historyIndex, appDataDirs, env = proc
         cache: 0,
         output: 0,
         models: new Map(),
+        modelUsage: new Map(),
         children: new Set(),
         lastTs: rootEntry?.lastTs || 0,
       });
@@ -779,6 +1234,9 @@ export function computeHistory(rangeInput, historyIndex, appDataDirs, env = proc
     if (convId !== rootId) g.children.add(convId);
     for (const [model, mt] of stats.models.entries()) {
       g.models.set(model, (g.models.get(model) || 0) + mt);
+    }
+    for (const [model, mv] of stats.modelUsage.entries()) {
+      addToModelAcc(g.modelUsage, model, mv.input, mv.cache, mv.output, 0, mv.offPeak);
     }
   }
 
@@ -797,6 +1255,7 @@ export function computeHistory(rangeInput, historyIndex, appDataDirs, env = proc
         output: g.output,
         total,
         hitRate: calcHitRate(g.cache, g.input),
+        cost: calcBucketCost(g.modelUsage, cfg),
         models: topModels,
         childCount: g.children.size,
         lastTs: g.lastTs,
@@ -805,12 +1264,12 @@ export function computeHistory(rangeInput, historyIndex, appDataDirs, env = proc
     .sort((a, b) => b.total - a.total)
     .slice(0, 10);
 
+  // External Provider: Codex (native rollout logs + ephemeral transcript fallback)
   const codexByKey = new Map();
   for (const [fp, entry] of Object.entries(historyIndex.data.codex || {})) {
     const key = entry.sessionId || fp;
     const prev = codexByKey.get(key);
-    const score = entry.prevTotal?.input || 0;
-    if (!prev || score >= (prev.prevTotal?.input || 0)) {
+    if (isBetterCodexEntry(entry, prev)) {
       codexByKey.set(key, entry);
     }
   }
@@ -819,16 +1278,45 @@ export function computeHistory(rangeInput, historyIndex, appDataDirs, env = proc
   let codexTotalIn = 0;
   let codexCached = 0;
   let codexOutput = 0;
+  const codexByModel = new Map();
+  let codexHasUnknownModel = false;
+  const rolloutSessionIds = new Set();
+
   for (const entry of codexByKey.values()) {
+    if (entry.sessionId && ((entry.prevTotal?.input || 0) + (entry.prevTotal?.output || 0) > 0)) {
+      rolloutSessionIds.add(entry.sessionId);
+    }
     let sIn = 0;
     let sCached = 0;
     let sOut = 0;
     for (const dKey of dateSet) {
       const d = entry.daily?.[dKey];
       if (!d) continue;
-      sIn += d.input || 0;
-      sCached += d.cached || 0;
-      sOut += d.output || 0;
+      if (d.models && typeof d.models === 'object') {
+        for (const [rawName, mv] of Object.entries(d.models)) {
+          const mName = safeKey(rawName);
+          const mi = mv.input || 0;
+          const mc = mv.cached || 0;
+          const mo = mv.output || 0;
+          if (mi + mc + mo <= 0) continue;
+          sIn += mi;
+          sCached += mc;
+          sOut += mo;
+          if (mName === '未知模型') codexHasUnknownModel = true;
+          addToModelAcc(codexByModel, mName, Math.max(0, mi - mc), mc, mo);
+        }
+      } else {
+        const mi = d.input || 0;
+        const mc = d.cached || 0;
+        const mo = d.output || 0;
+        if (mi + mc + mo > 0) {
+          sIn += mi;
+          sCached += mc;
+          sOut += mo;
+          codexHasUnknownModel = true;
+          addToModelAcc(codexByModel, '未知模型', Math.max(0, mi - mc), mc, mo);
+        }
+      }
     }
     if (sIn + sCached + sOut > 0) {
       codexSessions += 1;
@@ -837,10 +1325,269 @@ export function computeHistory(rangeInput, historyIndex, appDataDirs, env = proc
       codexOutput += sOut;
     }
   }
+
+  const allCodexTranscriptEvents = [];
+  for (const [convId, entry] of Object.entries(conversations)) {
+    if (!Array.isArray(entry.codexEvents)) continue;
+    for (const ev of entry.codexEvents) {
+      if (ev.sessionId && rolloutSessionIds.has(ev.sessionId)) continue;
+      allCodexTranscriptEvents.push({ convId, ev });
+    }
+  }
+  allCodexTranscriptEvents.sort((a, b) => {
+    const ta = a.ev.ts > 0 ? a.ev.ts : Number.MAX_SAFE_INTEGER;
+    const tb = b.ev.ts > 0 ? b.ev.ts : Number.MAX_SAFE_INTEGER;
+    if (ta !== tb) return ta - tb;
+    if ((a.ev.seq || 0) !== (b.ev.seq || 0)) return (a.ev.seq || 0) - (b.ev.seq || 0);
+    return a.convId < b.convId ? -1 : a.convId > b.convId ? 1 : 0;
+  });
+
+  const ephemeralCumBySid = new Map();
+  const seenAnonCodexKeys = new Set();
+  const ephemeralSessionsInRange = new Set();
+
+  for (const { convId, ev } of allCodexTranscriptEvents) {
+    let dIn = ev.input;
+    let dCached = ev.cached;
+    let dOut = ev.output;
+    let sessionKey;
+
+    if (ev.sessionId) {
+      const prev = ephemeralCumBySid.get(ev.sessionId) || { input: 0, cached: 0, output: 0 };
+      dIn = Math.max(0, ev.input - prev.input);
+      dCached = Math.max(0, ev.cached - prev.cached);
+      dOut = Math.max(0, ev.output - prev.output);
+      ephemeralCumBySid.set(ev.sessionId, {
+        input: Math.max(prev.input, ev.input),
+        cached: Math.max(prev.cached, ev.cached),
+        output: Math.max(prev.output, ev.output),
+      });
+      sessionKey = `sid:${ev.sessionId}`;
+    } else if (ev.callKey) {
+      const scoped = `${convId}:${ev.callKey}`;
+      if (seenAnonCodexKeys.has(scoped)) continue;
+      seenAnonCodexKeys.add(scoped);
+      sessionKey = `anon:${scoped}`;
+    } else {
+      sessionKey = `anon:${convId}:${ev.seq}`;
+    }
+
+    if (!dateSet.has(ev.dateKey)) continue;
+    if (dIn + dCached + dOut <= 0) continue;
+
+    ephemeralSessionsInRange.add(sessionKey);
+    codexTotalIn += dIn;
+    codexCached += dCached;
+    codexOutput += dOut;
+    const mName = safeKey(ev.model);
+    if (mName === '未知模型') codexHasUnknownModel = true;
+    addToModelAcc(codexByModel, mName, Math.max(0, dIn - dCached), dCached, dOut);
+  }
+  codexSessions += ephemeralSessionsInRange.size;
   const codexUncached = Math.max(0, codexTotalIn - codexCached);
   const codexTotal = codexTotalIn + codexOutput;
   const codexHitRate = codexTotalIn > 0 ? (codexCached / codexTotalIn) * 100 : null;
   const rateLimits = readLatestCodexRateLimits(env, { nowMs });
+  const codexDefaultModel = cfg?.providerDefaultModels?.codex || null;
+  const codexCost = calcBucketCost(codexByModel, cfg, { fallbackModel: codexDefaultModel });
+  const codexModels = [...codexByModel.entries()]
+    .filter(([m]) => m !== '未知模型')
+    .map(([model, mv]) => ({
+      model,
+      input: mv.input,
+      cache: mv.cache,
+      output: mv.output,
+      total: mv.input + mv.cache + mv.output,
+      hitRate: calcHitRate(mv.cache, mv.input),
+      cost: calcModelCost(model, mv, cfg),
+    }))
+    .filter((m) => m.total > 0)
+    .sort((a, b) => b.total - a.total);
+
+  const codex = {
+    id: 'codex',
+    displayName: 'Codex',
+    kind: 'builtin',
+    sessions: codexSessions,
+    uncachedInput: codexUncached,
+    cached: codexCached,
+    output: codexOutput,
+    total: codexTotal,
+    hitRate: codexHitRate,
+    models: codexModels,
+    defaultModel: codexDefaultModel,
+    needsDefaultModel: codexSessions > 0 && codexHasUnknownModel && !codexDefaultModel,
+    cost: codexCost,
+    rateLimits,
+  };
+
+  // External Providers: Generic sniffed MCP usage aggregated in chronological event order across all conversations
+  const allMcpEvents = [];
+  for (const [convId, entry] of Object.entries(conversations)) {
+    if (!Array.isArray(entry.mcpEvents)) continue;
+    for (const ev of entry.mcpEvents) {
+      allMcpEvents.push({ convId, ev });
+    }
+  }
+  allMcpEvents.sort((a, b) => {
+    const ta = a.ev.ts > 0 ? a.ev.ts : Number.MAX_SAFE_INTEGER;
+    const tb = b.ev.ts > 0 ? b.ev.ts : Number.MAX_SAFE_INTEGER;
+    if (ta !== tb) return ta - tb;
+    if ((a.ev.seq || 0) !== (b.ev.seq || 0)) return (a.ev.seq || 0) - (b.ev.seq || 0);
+    return a.convId < b.convId ? -1 : a.convId > b.convId ? 1 : 0;
+  });
+
+  const mcpAgg = new Map();
+  for (const { convId, ev } of allMcpEvents) {
+    if (!isSafeModelKey(ev.providerId)) continue;
+    if (!mcpAgg.has(ev.providerId)) {
+      mcpAgg.set(ev.providerId, {
+        id: ev.providerId,
+        displayName: ev.displayName || ev.providerId.replace(/^mcp:/, ''),
+        calls: 0,
+        convRoots: new Set(),
+        uncachedInput: 0,
+        cached: 0,
+        output: 0,
+        cacheWrite: 0,
+        byModel: new Map(),
+        hasUnknownModel: false,
+        seenRespKeys: new Set(),
+        seenCallKeys: new Set(),
+        cumPrevBySid: new Map(),
+      });
+    }
+    const g = mcpAgg.get(ev.providerId);
+    if (ev.displayName) g.displayName = ev.displayName;
+
+    // Shared upstream response deduplication: advance cumulative watermark even if respKey was already billed
+    if (ev.respKey && g.seenRespKeys.has(ev.respKey)) {
+      if (ev.isCumulative && ev.sessionId) {
+        const prev = g.cumPrevBySid.get(ev.sessionId) || { input: 0, cached: 0, output: 0, cacheWrite: 0 };
+        g.cumPrevBySid.set(ev.sessionId, {
+          input: Math.max(prev.input, ev.uncachedInput),
+          cached: Math.max(prev.cached, ev.cached),
+          output: Math.max(prev.output, ev.output),
+          cacheWrite: Math.max(prev.cacheWrite, ev.cacheWrite || 0),
+        });
+      }
+      continue;
+    }
+    if (ev.respKey) g.seenRespKeys.add(ev.respKey);
+
+    let addIn = ev.uncachedInput;
+    let addCached = ev.cached;
+    let addOut = ev.output;
+    let addCacheWrite = ev.cacheWrite || 0;
+
+    if (ev.isCumulative && ev.sessionId) {
+      const prev = g.cumPrevBySid.get(ev.sessionId) || { input: 0, cached: 0, output: 0, cacheWrite: 0 };
+      addIn = Math.max(0, ev.uncachedInput - prev.input);
+      addCached = Math.max(0, ev.cached - prev.cached);
+      addOut = Math.max(0, ev.output - prev.output);
+      addCacheWrite = Math.max(0, (ev.cacheWrite || 0) - prev.cacheWrite);
+      g.cumPrevBySid.set(ev.sessionId, {
+        input: Math.max(prev.input, ev.uncachedInput),
+        cached: Math.max(prev.cached, ev.cached),
+        output: Math.max(prev.output, ev.output),
+        cacheWrite: Math.max(prev.cacheWrite, ev.cacheWrite || 0),
+      });
+    } else if (ev.callKey) {
+      const scoped = `${convId}:${ev.callKey}`;
+      if (g.seenCallKeys.has(scoped)) continue;
+      g.seenCallKeys.add(scoped);
+      if (ev.sessionId) {
+        const prev = g.cumPrevBySid.get(ev.sessionId) || { input: 0, cached: 0, output: 0, cacheWrite: 0 };
+        g.cumPrevBySid.set(ev.sessionId, {
+          input: Math.max(prev.input, ev.uncachedInput),
+          cached: Math.max(prev.cached, ev.cached),
+          output: Math.max(prev.output, ev.output),
+          cacheWrite: Math.max(prev.cacheWrite, ev.cacheWrite || 0),
+        });
+      }
+    } else if (ev.sessionId) {
+      const prev = g.cumPrevBySid.get(ev.sessionId) || { input: 0, cached: 0, output: 0, cacheWrite: 0 };
+      g.cumPrevBySid.set(ev.sessionId, {
+        input: Math.max(prev.input, ev.uncachedInput),
+        cached: Math.max(prev.cached, ev.cached),
+        output: Math.max(prev.output, ev.output),
+        cacheWrite: Math.max(prev.cacheWrite, ev.cacheWrite || 0),
+      });
+    }
+
+    if (!dateSet.has(ev.dateKey)) continue;
+
+    g.calls += 1;
+    g.convRoots.add(rootOf(convId));
+    if (addIn + addCached + addOut + addCacheWrite <= 0) continue;
+
+    g.uncachedInput += addIn;
+    g.cached += addCached;
+    g.output += addOut;
+    g.cacheWrite += addCacheWrite;
+
+    const mName = safeKey(ev.model);
+    if (mName === '未知模型') g.hasUnknownModel = true;
+    const effectiveModel = mName === '未知模型' ? (cfg?.providerDefaultModels?.[g.id] || null) : mName;
+    const evOffPeak = isOffPeakForModel(effectiveModel, ev.ts)
+      ? { input: addIn, cache: addCached, output: addOut }
+      : null;
+    addToModelAcc(g.byModel, mName, addIn, addCached, addOut, addCacheWrite, evOffPeak);
+  }
+
+  const mcpExternalProviders = [...mcpAgg.values()]
+    .filter((g) => g.uncachedInput + g.cached + g.output + g.cacheWrite > 0)
+    .map((g) => {
+      const defaultModel = cfg?.providerDefaultModels?.[g.id] || null;
+      const total = g.uncachedInput + g.cached + g.output + g.cacheWrite;
+      const pModels = [...g.byModel.entries()]
+        .filter(([m]) => m !== '未知模型')
+        .map(([model, mv]) => {
+          const cost = calcModelCost(model, mv, cfg);
+          if (mv.cacheWrite > 0) {
+            cost.hasCacheWrite = true;
+            if (cost.priced) cost.status = 'partial';
+          }
+          return {
+            model,
+            input: mv.input,
+            cache: mv.cache,
+            output: mv.output,
+            cacheWrite: mv.cacheWrite,
+            total: mv.input + mv.cache + mv.output + mv.cacheWrite,
+            hitRate: calcHitRate(mv.cache, mv.input),
+            cost,
+          };
+        })
+        .filter((m) => m.total > 0)
+        .sort((a, b) => b.total - a.total);
+      return {
+        id: g.id,
+        displayName: g.displayName,
+        kind: 'mcp',
+        sessions: g.convRoots.size,
+        calls: g.calls,
+        uncachedInput: g.uncachedInput,
+        cached: g.cached,
+        output: g.output,
+        cacheWrite: g.cacheWrite,
+        total,
+        hitRate: calcHitRate(g.cached, g.uncachedInput),
+        models: pModels,
+        defaultModel,
+        needsDefaultModel: g.hasUnknownModel && !defaultModel,
+        hasCacheWrite: g.cacheWrite > 0,
+        cost: calcBucketCost(g.byModel, cfg, { fallbackModel: defaultModel }),
+        rateLimits: null,
+      };
+    })
+    .sort((a, b) => b.total - a.total);
+
+  const externalProviders = [];
+  if (codex.sessions > 0 || typeof codex.rateLimits?.usedPercent === 'number') {
+    externalProviders.push(codex);
+  }
+  externalProviders.push(...mcpExternalProviders);
 
   const divisor = range === '1d' ? Math.max(1, nowHour + 1) : daysCount;
   const summary = {
@@ -850,35 +1597,49 @@ export function computeHistory(rangeInput, historyIndex, appDataDirs, env = proc
     cache: hasData ? totalCache : 0,
     output: hasData ? totalOutput : 0,
     hitRate: hasData ? calcHitRate(totalCache, totalInput) : null,
+    cost: summaryCost,
     conversationCount: rootGroups.size,
     turnCount: totalTurns,
     avgPerUnit: hasData ? totalTokens / divisor : 0,
+    avgCostPerUnit: hasData && typeof summaryCost.usd === 'number' ? summaryCost.usd / divisor : null,
     unitLabel: range === '1d' ? '时均' : '日均',
   };
 
-  const codex = {
-    sessions: codexSessions,
-    uncachedInput: codexUncached,
-    cached: codexCached,
-    output: codexOutput,
-    total: codexTotal,
-    hitRate: codexHitRate,
-    rateLimits,
-  };
+  const unpricedSet = new Set();
+  for (const m of summaryCost.unpricedModels || []) {
+    if (m && m !== '未知模型') unpricedSet.add(m);
+  }
+  for (const ep of externalProviders) {
+    for (const m of ep.cost?.unpricedModels || []) {
+      if (m && m !== '未知模型') unpricedSet.add(m);
+    }
+  }
+  const unpricedModels = [...unpricedSet].sort();
+  const unboundProviders = externalProviders
+    .filter((ep) => ep.needsDefaultModel)
+    .map((ep) => ({ id: ep.id, displayName: ep.displayName }));
 
-  const etag = [
-    range,
-    todayKey,
-    nowHour,
-    summary.total,
-    summary.conversationCount,
-    codex.total,
-    codex.sessions,
-    rateLimits?.capturedAt ?? 'none',
-    rateLimits?.usedPercent ?? 'none',
-    topConversations[0]?.id ?? 'none',
-    topConversations[0]?.total ?? 0,
-  ].join('|');
+  const etag = createHash('sha256')
+    .update(JSON.stringify({
+      range,
+      todayKey,
+      nowHour,
+      summary,
+      series,
+      models,
+      codex,
+      externalProviders,
+      topConversations,
+      unpricedModels,
+      unboundProviders,
+      pricing: {
+        currency: cfg.currency,
+        exchangeRate: cfg.exchangeRate,
+        revision: cfg.revision,
+      },
+    }))
+    .digest('hex')
+    .slice(0, 32);
 
   return {
     range,
@@ -888,6 +1649,9 @@ export function computeHistory(rangeInput, historyIndex, appDataDirs, env = proc
     series,
     models,
     codex,
+    externalProviders,
+    unpricedModels,
+    unboundProviders,
     topConversations,
     updatedAt: new Date(nowMs).toISOString(),
   };
